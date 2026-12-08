@@ -1,0 +1,63 @@
+# musehub 通用部署 compose 文件
+# 用法：docker compose 
+#   docker compose up -d
+# 路径说明：
+#   ./musehub-code  放 musehub 的代码（sender、start.sh）
+#   ./musehub-data  放 musehub 的数据（workers.json、key 文件、回单队列）
+#   ./deliveries    成品目录，工人传的文件落在这
+#   ./muse2api-data muse2api 的数据目录，里面要有 accounts.json（只读挂载）
+# 前置：muse2api 已经在跑（账号池），musehub 的代码已经放在 ./musehub-code 目录下。
+# 镜像复用 muse2api 的，不用另外打镜像。
+# 敏感值（PMO_SEND_KEY）第一次部署时自己生成一个填进去，不要用别人的。
+
+services:
+  musehub:
+    image: muse2api:latest
+    container_name: musehub
+    init: true
+    restart: always
+    ports:
+      - 18611:18611
+    environment:
+      - TZ=Asia/Shanghai
+      # --- sender (号主派单发送器 + 上传口 + 盯对话) ---
+      - MUSE2API_HOME=/svcdata
+      - MUSE2API_HOME_DIR=/svcdata
+      - MUSE2API_PROFILE_ROOT=/svcdata/profiles
+      - MUSE2API_CDP_PORT=19214
+      - MUSE2API_LOGIN_WAIT=120
+      - PMO_SEND_PORT=18611
+      # 发送 key：领队调派单接口用的鉴权，第一次部署时自己生成一串随机字符填这里
+      - PMO_SEND_KEY=<自己生成一个，越长越好>
+      # 技师自动入编用的地址（入编时后台自动派安装单，会把这两个值填进脚本里）：
+      # SENDER 是技师能连到的发送器地址（你 NAS 的 tailnet 地址 + 端口）
+      - PMO_SENDER_URL=http://<你 NAS 的 tailnet 地址>:18611
+      # TUNNEL_PROXY 是技师 VM 连 tailnet 用的隧道代理；没有就留空，安装单里会提醒技师自己填
+      - PMO_TUNNEL_PROXY=http://<你的隧道代理>:3130
+      # 常驻脚本在代码里的目录（一般不用改）
+      - PMO_WORKER_SCRIPTS_DIR=/work/worker-scripts
+      # --- /upload (工人交文件) ---
+      - DELIVERIES_DIR=/deliveries
+      # 成品在宿主机上的实际目录，跟下面 volumes 里 ./deliveries 对应，改 volumes 时这里也要改
+      - DELIVERIES_HOST_DIR=./deliveries
+      - PMO_UPLOAD_KEY_FILE=/svcdata/upload-key.txt
+      # --- /replies (盯对话 watcher, 独立浏览器) ---
+      - PMO_WATCHER_CDP_PORT=19215
+      - PMO_WATCHER_PROFILE_ROOT=/svcdata/profiles-watch
+    volumes:
+      # musehub 代码（只读），启动脚本 start.sh 在里面
+      - ./musehub-code:/work:ro
+      # musehub 数据（workers.json、key 文件、回单队列、代理测试结果都在这）
+      - ./musehub-data:/svcdata
+      # 成品目录，工人传的文件落在这，按技师分文件夹
+      - ./deliveries:/deliveries
+      # muse2api 的账号数据，只读，sender 读里面的 accounts.json 拿 session
+      - ./muse2api-data:/nasdata:ro
+      # 时区文件只读挂载，保证容器里时间是对的
+      - /etc/localtime:/etc/localtime:ro
+      - /etc/timezone:/etc/timezone:ro
+    # Chrome 要用的共享内存，不给够会崩
+    shm_size: 2gb
+    command:
+      - bash
+      - /work/start.sh

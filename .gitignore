@@ -1,0 +1,15 @@
+# musehub 部署时产生的数据和密钥，绝不进仓库
+musehub-data/
+deliveries/
+muse2api-data/
+*.log
+__pycache__/
+*.pyc
+upload-key.txt
+workers.json
+accounts.json
+admin-settings.json
+send-stats.json
+replies-state.json
+proxy-test-state.json
+.DS_Store
