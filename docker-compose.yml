@@ -1,16 +1,11 @@
 # musehub 朋友直接部署版
-#
-# 准备：
-#   1. 拉仓库，代码放进 ./musehub-code/，建空目录 ./musehub-data/ 和 ./deliveries/
-#   2. 打镜像：docker build -t musehub:latest .
-#   3. 只改下面两处（标了 ★），然后 docker compose up -d
-#   4. 内网打开后台 http://<NAS局域网IP>:18611/admin
-#      默认 admin/admin，首次登录强制改密（至少 10 字）
-#
-# Lucky 一条反代就够：Web 主规则高位端口、开 TLS、默认关闭连接；
-# 一条反向代理子规则，后端填 http://127.0.0.1:18612（末尾不加路径）。
-# 不要用 TCP 端口转发代替 Web 反代；防火墙只放行 Lucky 高位端口。
-# 前提：NAS 有公网 IPv6（或真公网 IPv4）；CGNAT 大内网且无 IPv6 入站不成立。
+# 1. 建空目录 ./musehub-data/ 和 ./deliveries/
+# 2. docker build -t musehub:latest .
+# 3. 改下面 ★ 一处，docker compose up -d
+# 4. 内网打开 http://<NAS局域网IP>:18611/admin（admin/admin，首次强制改密）
+#    公网地址在后台「公网地址设置」填
+# Lucky：一条 HTTPS 反代到 http://127.0.0.1:18612，默认关闭连接；
+# 防火墙只放行 Lucky 高位端口。前提：公网 IPv6（或真公网 IPv4）。
 
 services:
   musehub:
@@ -19,25 +14,15 @@ services:
     init: true
     restart: unless-stopped
     ports:
-      # 内网口：后台 + 全部 API，只对局域网开放，绝不要映射到公网
       - "18611:18611"
-      # 公网 API 口：只绑本机回环，供同机 Lucky 反代；后台不走这里
       - "127.0.0.1:18612:18612"
     environment:
       - TZ=Asia/Shanghai
-      # ★ 你的公网地址（Lucky DDNS 域名 + 高位端口，HTTPS；
-      #   也可启动后在后台「公网地址设置」里填，后台优先）
-      - PMO_PUBLIC_URL=https://<你的公网域名:高位端口>
-      # ★ 自己生成至少 32 字随机字符，不要用别人的
+      # ★ 自己生成至少 32 字随机字符
       - PMO_SEND_KEY=<自己生成至少32字随机字符>
     volumes:
-      # 代码只读挂载，改代码不用重打镜像
-      - ./musehub-code:/work:ro
-      # 数据：账号 profile、key、回单队列、登记信息
       - ./musehub-data:/svcdata
-      # 成品目录，技师传的文件按人分文件夹落在这
       - ./deliveries:/deliveries
-    # Chromium 共享内存，不给够会崩
     shm_size: 2gb
     healthcheck:
       test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18611/health', timeout=5)"]

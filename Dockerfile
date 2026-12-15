@@ -1,7 +1,7 @@
 # musehub 自带镜像：Python + Playwright + Chromium，不依赖 muse2api。
 #
-# 代码不打进镜像，运行时从宿主机只读挂载到 /work（start.sh 在里面），
-# 改代码不用重新打镜像。镜像只提供运行环境。
+# 代码打进镜像（/work），朋友部署不用挂载代码目录；
+# 升级靠拉新代码重新 docker build。
 # 依赖：
 #   - curl：代理测试（_run_curl_proxy_test）用。
 #   - Playwright + Chromium：派单浏览器引擎（pw_engine.py）。
@@ -30,4 +30,9 @@ RUN pip install --no-cache-dir \
 RUN playwright install chromium --with-deps
 
 WORKDIR /work
+# 业务代码全部打进镜像：服务、后台、领队包、技师常驻脚本模板。
+COPY admin.py extract_seed.py login_session.py mh_proxy.py migrate.py \
+     owner_send_service.py pw_engine.py start.sh /work/
+COPY leader /work/leader
+COPY worker-scripts /work/worker-scripts
 CMD ["bash", "/work/start.sh"]

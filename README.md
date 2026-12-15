@@ -78,7 +78,7 @@ Chromium profile（登录态存在 profile 目录里），派单时现起浏览�
    send key 由 bootstrap 兑换下发给领队，不用手工抄给领队。
 2. **公网直连（唯一模式）**：有公网 IPv6/IPv4 + Lucky（DDNS + ACME
    证书 + HTTPS 反代），不用 Tailscale、不用逐台审批入网。公网地址
-   在后台「公网地址设置」填，或 compose 里设 `PMO_PUBLIC_URL`。见下节。
+   启动后在后台「公网地址设置」填（持久化保存，不用写 compose）。见下节。
 3. **管理后台默认账号**：`admin` / `admin`，第一次登录会强制改密
    （新密码至少 10 字），改完才能用其他后台功能。
 4. **技师这边**：设为技师后后台自动派安装单（常驻脚本 + 一次性口令），
@@ -106,8 +106,8 @@ Chromium profile（登录态存在 profile 目录里），派单时现起浏览�
 3. 路由器/光猫 IPv6 防火墙只放行 Lucky 的高位端口到 NAS；
    18611（后台+内网 API）与 18612（公网 API 原生口）都不直接暴露。
 4. musehub 后台「公网地址设置」填公网地址
-   （如 `https://子域名:高位端口`），或 compose 里设
-   `PMO_PUBLIC_URL`。之后添加领队/技师的安装单自动带公网地址。
+   （如 `https://子域名:高位端口`，持久化保存）。
+   之后添加领队/技师的安装单自动带公网地址。
 5. 服务端纵深防御已内置：公网监听只认白名单方法+路径、限流、
    请求体上限、健康检查瘦身、每技师独立 key、口令哈希存储；
    Lucky 一条反代是入口，服务端守卫是第二层。想在 Lucky 再按路径
@@ -119,9 +119,8 @@ Chromium profile（登录态存在 profile 目录里），派单时现起浏览�
 ## 运行方式
 
 - 先打镜像：`docker build -t musehub:latest .`（在放 `Dockerfile` 的目录里，
-  代码不打进镜像，运行时只读挂载）。
-- 代码放 `./musehub-code`（只读挂载，含 `leader/` 与 `worker-scripts/`
-  子目录），数据放 `./musehub-data`，成品放 `./deliveries`。
+  代码含 `leader/` 与 `worker-scripts/` 全部打进镜像，不用挂载代码目录；
+  升级靠拉新代码重新 build）。数据放 `./musehub-data`，成品放 `./deliveries`。
 - 账号登录态：每个账号一个 profile 目录 `./musehub-data/profiles/<账号 id>/`，
   登记在 `./musehub-data/accounts.json`（`{id, label, profile, enabled}`，不存 cookie）。
   新账号在管理后台用内嵌网页登录导入（本人登录或一次性登录链接）；
