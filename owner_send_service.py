@@ -33,6 +33,14 @@
   POST /upload {"worker": "<label>", "filename": "...", "content_base64": "..."}
                Header: Authorization: Bearer <技师专属 upload key>
                工人交文件用; 落盘到 /vol1/1000/muse/<label>/, 返回绝对路径
+  POST /upload-bin-init {"worker", "filename", "upload_id", "size", "sha256"}
+  POST /upload-bin-chunk?worker=&upload_id=&offset=
+               Header: X-Chunk-Sha256, body 原始字节 (上限 8MiB)
+  POST /upload-bin-status {"worker", "upload_id"}
+  POST /upload-bin-complete {"worker", "filename", "upload_id", "size", "sha256"}
+               二进制并行分片 + 断点续传 (intervals 为 [start, end)
+               半开区间); 旧 base64 /upload、/upload-chunk、
+               /upload-complete 保留兼容。
   GET  /download?worker=<label>&filename=<name>
                Header: Authorization: Bearer <技师专属 upload key>
                工人取文件用 (拼片、跨技师取素材); 只读 /vol1/1000/muse/<label>/
@@ -158,8 +166,10 @@ MIN_KEY_LEN = 32
 PUBLIC_API_PORT = _env_int("PMO_PUBLIC_API_PORT", 18612, minimum=0)
 ACCESS_FILE = os.environ.get("PMO_ACCESS_FILE", "/svcdata/access.json")
 ACCESS_MODES = ("direct",)
-# 单文件总量配额 (/upload 解码后 / 分片拼装后), 默认 512MiB。
-MAX_FILE_BYTES = _env_int("PMO_MAX_FILE_BYTES", 512 * 1024 * 1024,
+# 单文件总量配额 (/upload 解码后 / 分片拼装后 / 二进制分片声明
+# size), 默认 16GiB (2026-12-15 DBOND 批准大文件直连 NAS),
+# 环境变量 PMO_MAX_FILE_BYTES 仍可调。
+MAX_FILE_BYTES = _env_int("PMO_MAX_FILE_BYTES", 16 * 1024 * 1024 * 1024,
                           minimum=1)
 
 
@@ -2457,7 +2467,7 @@ def get_in_flight():
 
 
 # ---- HTTP API (FastAPI; 与 muse2api 同镜像, fastapi/uvicorn 已装) ----
-from fastapi import FastAPI, Header, HTTPException, Request  # noqa: E402
+from fastapi import Body, FastAPI, Header, HTTPException, Request  # noqa: E402
 from fastapi.responses import FileResponse, JSONResponse, Response  # noqa: E402
 
 # --- 硬化中间件: 限流 + body 上限 (两 app 都挂) / 公网守卫 (只挂
@@ -2482,9 +2492,14 @@ BODY_LIMITS = {
     "/leader/confirm": 64 * 1024,
     "/wake": 64 * 1024,
     "/upload-complete": 64 * 1024,
+    "/upload-bin-init": 64 * 1024,
+    "/upload-bin-status": 64 * 1024,
+    "/upload-bin-complete": 64 * 1024,
     "/send": 512 * 1024,
     "/upload": 8 * 1024 * 1024,
     "/upload-chunk": 4 * 1024 * 1024,
+    # 二进制分片原始字节上限 8MiB (与 BIN_CHUNK_MAX 一致)。
+    "/upload-bin-chunk": 8 * 1024 * 1024,
 }
 _rate_store = {}
 _rate_lock = threading.Lock()
@@ -2661,7 +2676,7 @@ class _HardeningMiddleware:
             _rate_record(auth_fail_key, "auth_fail_ip_path")
 
 
-# 公网白名单: 13 条 API + 瘦身 health。方法+路径精确匹配,
+# 公网白名单: 17 条 API + 瘦身 health。方法+路径精确匹配,
 # 其余 (含 /admin、/config/*、/docs、根路径) 一律 404,
 # 不泄露内网路由存在与否。
 PUBLIC_ROUTES = {
@@ -2672,6 +2687,10 @@ PUBLIC_ROUTES = {
     ("POST", "/upload"),
     ("POST", "/upload-chunk"),
     ("POST", "/upload-complete"),
+    ("POST", "/upload-bin-init"),
+    ("POST", "/upload-bin-chunk"),
+    ("POST", "/upload-bin-status"),
+    ("POST", "/upload-bin-complete"),
     ("GET", "/download"),
     ("POST", "/onboard"),
     ("POST", "/leader/bootstrap"),
@@ -2853,6 +2872,9 @@ def _safe_filename(name):
         return None
     if "/" in name or "\\" in name or "\x00" in name:
         return None
+    if name == ".chunks":
+        # 与分片暂存根目录同名, 落盘会撞目录, 直接拒。
+        return None
     if len(name.encode("utf-8")) > 200:
         return None
     return name
@@ -2861,7 +2883,9 @@ def _safe_filename(name):
 @app.get("/")
 def root():
     return {"service": "pmo-owner-dispatch", "version": "2.4",
-            "endpoints": ["/send", "/upload", "/download", "/report",
+            "endpoints": ["/send", "/upload", "/upload-bin-init",
+                          "/upload-bin-chunk", "/upload-bin-status",
+                          "/upload-bin-complete", "/download", "/report",
                           "/replies", "/reports", "/config/workers",
                           "/leader/bootstrap", "/leader/confirm",
                           "/leader/package", "/leader/download",
@@ -2988,7 +3012,13 @@ def upload(body: dict, request: Request,
 # 约 1.4MB JSON, 远低于已验证能过的体量, 留足余量。
 # /upload 原接口一字不动, 小文件继续走它。
 CHUNK_SIZE_MAX = 2 * 1024 * 1024   # 单分片解码后上限 2MB (硬拒)
-CHUNK_TTL_S = 24 * 3600            # 未完成的 chunk 目录保留 24 小时
+CHUNK_TTL_S = 7 * 24 * 3600        # 未完成的暂存目录保留 7 天
+                                   # (二进制断点续传窗口, 旧分片同享)
+BIN_CHUNK_MAX = 8 * 1024 * 1024   # 二进制单片原始字节上限 8MiB
+UPLOAD_ID_MAX_LEN = 128            # upload_id 长度上限 (ASCII)
+# intervals 条数上限: 防客户端用大量 1 字节碎片把 meta 撑爆。
+# 16GiB 按每片至少 256KiB 估算最多 65536 个不相交区间, 留 2 倍。
+BIN_INTERVALS_MAX = 131072
 
 
 def _max_file_bytes():
@@ -2996,21 +3026,24 @@ def _max_file_bytes():
     try:
         v = int(MAX_FILE_BYTES)
     except (TypeError, ValueError):
-        return 512 * 1024 * 1024
-    return v if v > 0 else 512 * 1024 * 1024
+        return 16 * 1024 * 1024 * 1024
+    return v if v > 0 else 16 * 1024 * 1024 * 1024
 
 
 def _chunk_total_max():
     """total_chunks 上限随总量配额收紧: 按每片至少 256KiB
     估算 (标准客户端 1MiB/片, 留 4 倍余量给小片客户端),
-    封顶 10000; 下限 1024 保证小配额配置下正常分片流程
-    仍走得通 (真正的总量拦截在 upload-complete 拼装处)。"""
-    return max(1024, min(10000, math.ceil(
+    封顶 65536 (16GiB / 256KiB, 随默认配额放大); 下限 1024
+    保证小配额配置下正常分片流程仍走得通 (真正的总量拦截
+    在 upload-complete 拼装处)。"""
+    return max(1024, min(65536, math.ceil(
         _max_file_bytes() / (256 * 1024))))
 
 
 CHUNK_TOTAL_MAX = _chunk_total_max()
-_UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+# 首字符必须字母数字: 拒 "."/".."/".hidden" 这类点段, 防暂存
+# 目录穿到 .chunks 之外; 其余仍是 [A-Za-z0-9._-] 纯 ASCII。
+_UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 def _chunk_dir(label, upload_id):
@@ -3019,8 +3052,25 @@ def _chunk_dir(label, upload_id):
 
 
 def _valid_upload_id(upload_id):
-    return isinstance(upload_id, str) and bool(
-        _UPLOAD_ID_RE.match(upload_id))
+    return (isinstance(upload_id, str)
+            and 1 <= len(upload_id) <= UPLOAD_ID_MAX_LEN
+            and bool(_UPLOAD_ID_RE.match(upload_id)))
+
+
+# 二进制上传 per-upload 锁: 同一 (label, upload_id) 的 init/
+# chunk/status/complete/prune 串行, 不同 upload 互不阻塞,
+# 并行分片靠它保护 meta intervals 与 data.part 写入不打架。
+_BIN_LOCKS = {}
+_BIN_LOCKS_GUARD = threading.Lock()
+
+
+def _bin_lock(label, upload_id):
+    key = (label, upload_id)
+    with _BIN_LOCKS_GUARD:
+        lock = _BIN_LOCKS.get(key)
+        if lock is None:
+            lock = _BIN_LOCKS[key] = threading.Lock()
+        return lock
 
 
 def _valid_chunk_counts(chunk_index, total_chunks):
@@ -3036,8 +3086,12 @@ def _valid_chunk_counts(chunk_index, total_chunks):
 
 
 def _prune_old_chunks():
-    """best-effort: 清掉 .chunks 下超过 24 小时的旧目录。
-    每次 /upload-chunk 时顺手跑一次; 失败只记日志, 不影响本次上传。"""
+    """best-effort: 清掉 .chunks 下超过 CHUNK_TTL_S (7 天) 的
+    旧暂存目录 (旧 base64 分片与二进制暂存同享)。二进制暂存
+    以 meta.json 的 mtime 为准 (每收一片 meta 原子重写, mtime
+    即最后活动时间), 旧分片看目录 mtime。每次 /upload-chunk
+    与 /upload-bin-init 时顺手跑一次; 正在被写的 upload (锁
+    被占用) 跳过不删; 失败只记日志, 不影响本次上传。"""
     try:
         for label in os.listdir(DELIVERIES_DIR):
             chunks_root = os.path.join(DELIVERIES_DIR, label, ".chunks")
@@ -3047,11 +3101,26 @@ def _prune_old_chunks():
             for uid in os.listdir(chunks_root):
                 d = os.path.join(chunks_root, uid)
                 try:
-                    if (os.path.isdir(d)
-                            and now - os.path.getmtime(d) > CHUNK_TTL_S):
-                        shutil.rmtree(d)
-                        log.info("chunk prune label=%s upload_id=%s",
-                                 label, uid)
+                    if os.path.islink(d) or not os.path.isdir(d):
+                        continue
+                    meta_path = os.path.join(d, "meta.json")
+                    stamp = os.path.getmtime(
+                        meta_path if os.path.isfile(meta_path) else d)
+                    if now - stamp <= CHUNK_TTL_S:
+                        continue
+                    lock = _bin_lock(label, uid)
+                    if not lock.acquire(blocking=False):
+                        continue  # 正在写, 本轮不删
+                    try:
+                        # 拿锁后复查: 等锁期间可能刚收了新片。
+                        stamp = os.path.getmtime(
+                            meta_path if os.path.isfile(meta_path) else d)
+                        if now - stamp > CHUNK_TTL_S:
+                            shutil.rmtree(d)
+                            log.info("chunk prune label=%s upload_id=%s",
+                                     label, uid)
+                    finally:
+                        lock.release()
                 except Exception as e:  # noqa: BLE001
                     log.warning("chunk prune failed %s: %s", d, e)
     except Exception as e:  # noqa: BLE001
@@ -3095,6 +3164,11 @@ def upload_chunk(body: dict, request: Request,
     if len(data) > CHUNK_SIZE_MAX:
         raise HTTPException(status_code=400, detail="chunk too large")
     cdir = _chunk_dir(label, upload_id)
+    if os.path.isfile(os.path.join(cdir, "meta.json")):
+        # 该 upload_id 已被二进制上传占用, 两种协议不许混写。
+        raise HTTPException(
+            status_code=409,
+            detail="upload_id in use by binary upload")
     try:
         os.makedirs(cdir, exist_ok=True)
         part = os.path.join(cdir, f"{chunk_index:06d}.part")
@@ -3145,6 +3219,10 @@ def upload_complete(body: dict, request: Request,
             or not re.fullmatch(r"[0-9a-fA-F]{64}", sha256)):
         raise HTTPException(status_code=400, detail="bad sha256")
     cdir = _chunk_dir(label, upload_id)
+    if os.path.isfile(os.path.join(cdir, "meta.json")):
+        raise HTTPException(
+            status_code=409,
+            detail="upload_id in use by binary upload")
     missing = [i for i in range(total_chunks)
                if not os.path.isfile(os.path.join(cdir, f"{i:06d}.part"))]
     # 总量配额: 已到分片总和超配额就拒绝并清理暂存 (哪怕还缺
@@ -3194,6 +3272,467 @@ def upload_complete(body: dict, request: Request,
         log.error("upload-complete failed worker=%s file=%s upload_id=%s: %s",
                   label, filename, upload_id, e)
         raise HTTPException(status_code=500, detail="write failed")
+    host_path = f"{label}/{filename}"
+    log.info("upload ok worker=%s file=%s size=%d", label, filename, size)
+    return {"ok": True, "path": host_path, "size": size}
+
+
+# --- 二进制并行分片上传 (/upload-bin-*) ---
+# 背景: base64 JSON 分片有 33% 膨胀且只能串行小片, 大文件
+# (成片原片等) 太慢。2026-12-15 DBOND 批准二进制并行分片 +
+# 断点续传直连 NAS: 客户端先 init 声明 size/sha256, 再并行
+# 按 offset 发原始字节片 (单片上限 8MiB, 每片带 X-Chunk-Sha256
+# 先验后写), 服务端把片直接写进预分配的 sparse data.part 并
+# 在 meta.json 里记已收 intervals ([start, end) 半开区间,
+# 已合并排序); 断线重连同参数再 init 即拿到 intervals, 只补
+# 缺口; complete 缺片回 missing intervals, 齐了流式验全文件
+# SHA256 后 os.replace 原子落盘。暂存复用旧分片目录
+# DELIVERIES_DIR/<label>/.chunks/<upload_id>/ (内含 meta.json +
+# data.part), 与旧协议靠 meta.json 存在与否互斥 (同 upload_id
+# 混用报 409)。旧 /upload、/upload-chunk、/upload-complete
+# 一字不动保留兼容。鉴权与 /upload 同: 专属 key 只认本人。
+
+
+def _require_registered_label(label):
+    if label not in {c["label"] for c in get_workers().values()}:
+        raise HTTPException(
+            status_code=400,
+            detail="worker must be a registered label (e.g. 88号技师)")
+
+
+def _valid_sha256_hex(value):
+    return isinstance(value, str) and bool(
+        re.fullmatch(r"[0-9a-fA-F]{64}", value))
+
+
+def _parse_bin_fields(body):
+    """校验 init/complete 共用字段, 返回 (filename, upload_id,
+    size, sha256小写)。size 超配额 413, 其余不合法 400。"""
+    filename = _safe_filename(body.get("filename", ""))
+    if not filename:
+        raise HTTPException(status_code=400, detail="bad filename")
+    upload_id = body.get("upload_id", "")
+    if not _valid_upload_id(upload_id):
+        raise HTTPException(status_code=400, detail="bad upload_id")
+    size = body.get("size")
+    if isinstance(size, bool) or not isinstance(size, int) or size < 1:
+        raise HTTPException(status_code=400, detail="bad size")
+    if size > _max_file_bytes():
+        raise HTTPException(status_code=413, detail="file too large")
+    sha256 = body.get("sha256", "")
+    if not _valid_sha256_hex(sha256):
+        raise HTTPException(status_code=400, detail="bad sha256")
+    return filename, upload_id, size, sha256.lower()
+
+
+def _merge_intervals(intervals, size):
+    """校验并合并 intervals: 每条须 [start, end) 整数半开区间
+    且 0 <= start < end <= size, 条数不超 BIN_INTERVALS_MAX;
+    排序后合并重叠/相邻。任何伪造/越界条目抛 ValueError,
+    调用方据此拒收, 不让坏 meta 把 complete 骗过去。"""
+    if not isinstance(intervals, (list, tuple)) \
+            or len(intervals) > BIN_INTERVALS_MAX:
+        raise ValueError("bad intervals")
+    norm = []
+    for iv in intervals:
+        if not isinstance(iv, (list, tuple)) or len(iv) != 2:
+            raise ValueError("bad interval")
+        start, end = iv
+        if (isinstance(start, bool) or isinstance(end, bool)
+                or not isinstance(start, int)
+                or not isinstance(end, int)
+                or start < 0 or end <= start or end > size):
+            raise ValueError("bad interval")
+        norm.append((start, end))
+    norm.sort()
+    merged = []
+    for start, end in norm:
+        if merged and start <= merged[-1][1]:
+            if end > merged[-1][1]:
+                merged[-1][1] = end
+        else:
+            merged.append([start, end])
+    return merged
+
+
+def _received_bytes(received):
+    return sum(end - start for start, end in received)
+
+
+def _missing_intervals(received, size):
+    """received (已合并) 的补集, 同样 [start, end) 半开区间。"""
+    missing = []
+    cursor = 0
+    for start, end in received:
+        if start > cursor:
+            missing.append([cursor, start])
+        cursor = max(cursor, end)
+    if cursor < size:
+        missing.append([cursor, size])
+    return missing
+
+
+def _bin_meta_path(cdir):
+    return os.path.join(cdir, "meta.json")
+
+
+def _bin_data_path(cdir):
+    return os.path.join(cdir, "data.part")
+
+
+def _read_bin_meta(cdir):
+    """读 meta.json 并全量校验归一化; 不存在返回 None, 内容
+    损坏/被伪造抛 ValueError (调用方报 409, 客户端换新
+    upload_id 重传, 不拿坏状态继续)。"""
+    path = _bin_meta_path(cdir)
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            meta = json.load(f)
+    except Exception as e:  # noqa: BLE001
+        raise ValueError("corrupt meta") from e
+    if not isinstance(meta, dict):
+        raise ValueError("corrupt meta")
+    filename = _safe_filename(meta.get("filename", ""))
+    size = meta.get("size")
+    sha256 = meta.get("sha256", "")
+    if (not filename or filename != meta.get("filename")
+            or isinstance(size, bool) or not isinstance(size, int)
+            or size < 1 or not _valid_sha256_hex(sha256)):
+        raise ValueError("corrupt meta")
+    received = _merge_intervals(meta.get("received"), size)
+    created = meta.get("created")
+    return {
+        "filename": filename,
+        "size": size,
+        "sha256": sha256.lower(),
+        "received": received,
+        "created": created if isinstance(created, (int, float))
+        and not isinstance(created, bool) else time.time(),
+        "updated": meta.get("updated")
+        if isinstance(meta.get("updated"), (int, float))
+        and not isinstance(meta.get("updated"), bool) else time.time(),
+    }
+
+
+def _fsync_dir(path):
+    """best-effort fsync 目录, 让 rename 落盘更稳; 不支持就跳过。"""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def _write_bin_meta(cdir, meta):
+    """meta 原子写: tmp 写满 + fsync 后 os.replace, 并刷新
+    updated (prune 看 meta mtime 判活动)。调用方须持 per-upload
+    锁。"""
+    meta["updated"] = time.time()
+    path = _bin_meta_path(cdir)
+    tmp = path + f".tmp-{os.getpid()}-{threading.get_ident()}"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+    _fsync_dir(cdir)
+
+
+def _disk_free_bytes(path):
+    """path 所在文件系统剩余字节; path 不存在时向上找已存在
+    的祖先。取不到返回 None (不拦, 真写失败时再报)。"""
+    p = os.path.abspath(path)
+    while not os.path.exists(p):
+        parent = os.path.dirname(p)
+        if parent == p:
+            return None
+        p = parent
+    try:
+        return shutil.disk_usage(p).free
+    except OSError:
+        return None
+
+
+def _check_disk_space(label, needed):
+    """剩余空间装不下还差的字节数就 507, 别传到一半才爆盘。
+    sparse 预分配不占实盘, 所以按未收字节数估。"""
+    free = _disk_free_bytes(os.path.join(DELIVERIES_DIR, label))
+    if free is not None and free < needed:
+        raise HTTPException(
+            status_code=507, detail="insufficient storage")
+
+
+def _bin_meta_or_404(cdir):
+    try:
+        meta = _read_bin_meta(cdir)
+    except ValueError:
+        raise HTTPException(
+            status_code=409, detail="upload staging corrupt")
+    if meta is None:
+        raise HTTPException(status_code=404, detail="upload not found")
+    return meta
+
+
+@app.post("/upload-bin-init")
+def upload_bin_init(body: dict, request: Request,
+                    authorization: str | None = Header(default=None)):
+    """开/续一个二进制上传: {"worker", "filename", "upload_id",
+    "size", "sha256"} -> {"ok", "received": [[s, e), ...],
+    "size", "received_bytes"}。幂等: 同参数重 init 返回已收
+    intervals (断点续传只补缺口); 同 upload_id 参数冲突 409;
+    size 超配额 413; 磁盘装不下 507。新开时 data.part 预分配
+    sparse 到 size, meta.json 记声明与 intervals。"""
+    label = body.get("worker", "") if isinstance(body, dict) else ""
+    _check_upload_auth(authorization, label,
+                       public=_is_public_request(request))
+    _require_registered_label(label)
+    filename, upload_id, size, sha256 = _parse_bin_fields(body)
+    _prune_old_chunks()
+    cdir = _chunk_dir(label, upload_id)
+    with _bin_lock(label, upload_id):
+        try:
+            meta = _read_bin_meta(cdir)
+        except ValueError:
+            raise HTTPException(
+                status_code=409, detail="upload staging corrupt")
+        if meta is not None:
+            if (meta["filename"] != filename or meta["size"] != size
+                    or meta["sha256"] != sha256):
+                raise HTTPException(
+                    status_code=409,
+                    detail="upload_id already used with other params")
+            data_path = _bin_data_path(cdir)
+            if not os.path.isfile(data_path) \
+                    or os.path.getsize(data_path) != size:
+                raise HTTPException(
+                    status_code=409, detail="upload staging corrupt")
+            _check_disk_space(
+                label, size - _received_bytes(meta["received"]))
+            try:
+                _write_bin_meta(cdir, meta)  # 刷新活动时间防 prune
+            except OSError as e:
+                log.error("upload-bin-init failed worker=%s file=%s "
+                          "upload_id=%s: %s",
+                          label, filename, upload_id, e)
+                raise HTTPException(
+                    status_code=500, detail="write failed")
+            log.info("upload-bin-init resume worker=%s file=%s "
+                     "upload_id=%s size=%d received=%d",
+                     label, filename, upload_id, size,
+                     _received_bytes(meta["received"]))
+            return {"ok": True, "received": meta["received"],
+                    "size": size,
+                    "received_bytes": _received_bytes(meta["received"])}
+        if os.path.isdir(cdir) and os.listdir(cdir):
+            # 无 meta 但目录里有东西: 旧 base64 分片占着这个
+            # upload_id (或上次 init 半途崩了留的 data.part,
+            # 那种只有 data.part 一个文件, 允许覆盖重开)。
+            if os.listdir(cdir) != ["data.part"]:
+                raise HTTPException(
+                    status_code=409,
+                    detail="upload_id already in use")
+        _check_disk_space(label, size)
+        now = time.time()
+        meta = {"filename": filename, "size": size, "sha256": sha256,
+                "received": [], "created": now, "updated": now}
+        try:
+            os.makedirs(cdir, exist_ok=True)
+            # 先建 data.part 再写 meta: 崩在中间只留孤儿
+            # data.part, 重 init 可覆盖; 反过来 meta 指向
+            # 不存在的数据文件就只能报 corrupt 了。
+            with open(_bin_data_path(cdir), "wb") as f:
+                f.truncate(size)  # sparse 预分配, 不占实盘
+            _write_bin_meta(cdir, meta)
+        except OSError as e:
+            shutil.rmtree(cdir, ignore_errors=True)
+            log.error("upload-bin-init failed worker=%s file=%s "
+                      "upload_id=%s: %s", label, filename, upload_id, e)
+            if e.errno == 28:  # ENOSPC
+                raise HTTPException(
+                    status_code=507, detail="insufficient storage")
+            raise HTTPException(status_code=500, detail="write failed")
+        log.info("upload-bin-init ok worker=%s file=%s upload_id=%s "
+                 "size=%d", label, filename, upload_id, size)
+        return {"ok": True, "received": [], "size": size,
+                "received_bytes": 0}
+
+
+@app.post("/upload-bin-status")
+def upload_bin_status(body: dict, request: Request,
+                      authorization: str | None = Header(default=None)):
+    """查进度: {"worker", "upload_id"} -> {"ok", "received",
+    "size", "received_bytes", "filename", "sha256"}; 不存在 404。"""
+    label = body.get("worker", "") if isinstance(body, dict) else ""
+    _check_upload_auth(authorization, label,
+                       public=_is_public_request(request))
+    _require_registered_label(label)
+    upload_id = body.get("upload_id", "")
+    if not _valid_upload_id(upload_id):
+        raise HTTPException(status_code=400, detail="bad upload_id")
+    cdir = _chunk_dir(label, upload_id)
+    with _bin_lock(label, upload_id):
+        meta = _bin_meta_or_404(cdir)
+        return {"ok": True, "received": meta["received"],
+                "size": meta["size"],
+                "received_bytes": _received_bytes(meta["received"]),
+                "filename": meta["filename"],
+                "sha256": meta["sha256"]}
+
+
+@app.post("/upload-bin-chunk")
+def upload_bin_chunk(request: Request,
+                     payload: bytes = Body(default=b""),
+                     worker: str = "", upload_id: str = "",
+                     offset: str = "",
+                     authorization: str | None = Header(default=None),
+                     x_chunk_sha256: str | None = Header(default=None)):
+    """收一个二进制片: POST /upload-bin-chunk?worker=<label>
+    &upload_id=&offset=, header X-Chunk-Sha256, body 原始字节
+    (上限 8MiB, BODY_LIMITS 中间件先拦)。片哈希对不上 400
+    不落盘; offset/length 超出声明 size 400; 验过才按 offset
+    写 data.part 并合并 intervals 更新 meta (同 upload 串行
+    加锁, 不同 upload 并行)。同区间重发直接覆盖 (幂等)。
+    -> {"ok", "offset", "length", "received_bytes"}。"""
+    label = worker
+    _check_upload_auth(authorization, label,
+                       public=_is_public_request(request))
+    _require_registered_label(label)
+    if not _valid_upload_id(upload_id):
+        raise HTTPException(status_code=400, detail="bad upload_id")
+    # offset 只收纯十进制且限长: 防负数/科学计数/超长数字串。
+    if not re.fullmatch(r"[0-9]{1,20}", offset or ""):
+        raise HTTPException(status_code=400, detail="bad offset")
+    offset_int = int(offset)
+    if not _valid_sha256_hex(x_chunk_sha256 or ""):
+        raise HTTPException(
+            status_code=400, detail="bad X-Chunk-Sha256")
+    if not payload:
+        raise HTTPException(status_code=400, detail="empty chunk")
+    if len(payload) > BIN_CHUNK_MAX:
+        raise HTTPException(status_code=413, detail="chunk too large")
+    # 写盘前先验片哈希: 坏片不进 data.part, intervals 不记。
+    if not secrets.compare_digest(
+            hashlib.sha256(payload).hexdigest(),
+            x_chunk_sha256.lower()):
+        raise HTTPException(
+            status_code=400, detail="chunk sha256 mismatch")
+    cdir = _chunk_dir(label, upload_id)
+    with _bin_lock(label, upload_id):
+        meta = _bin_meta_or_404(cdir)
+        size = meta["size"]
+        # 防溢出: 先比 offset 再比剩余长度, 不做可能溢出的加法
+        # (Python int 不溢出, 但语义上把越界挡在写盘前)。
+        if offset_int > size or len(payload) > size - offset_int:
+            raise HTTPException(
+                status_code=400, detail="chunk out of range")
+        try:
+            received = _merge_intervals(
+                meta["received"] + [[offset_int,
+                                      offset_int + len(payload)]],
+                size)
+        except ValueError:
+            raise HTTPException(
+                status_code=400, detail="too many intervals")
+        try:
+            with open(_bin_data_path(cdir), "r+b") as f:
+                f.seek(offset_int)
+                f.write(payload)
+                f.flush()
+                os.fsync(f.fileno())
+            # 数据落盘后才记 intervals: meta 记了就必须真有。
+            meta["received"] = received
+            _write_bin_meta(cdir, meta)
+        except OSError as e:
+            log.error("upload-bin-chunk failed worker=%s upload_id=%s "
+                      "offset=%d: %s", label, upload_id, offset_int, e)
+            if e.errno == 28:  # ENOSPC
+                raise HTTPException(
+                    status_code=507, detail="insufficient storage")
+            raise HTTPException(status_code=500, detail="write failed")
+        received_bytes = _received_bytes(received)
+    log.info("upload-bin-chunk ok worker=%s upload_id=%s offset=%d "
+             "length=%d received=%d/%d",
+             label, upload_id, offset_int, len(payload),
+             received_bytes, size)
+    return {"ok": True, "offset": offset_int,
+            "length": len(payload), "received_bytes": received_bytes}
+
+
+@app.post("/upload-bin-complete")
+def upload_bin_complete(body: dict, request: Request,
+                        authorization: str | None = Header(default=None)):
+    """收尾: {"worker", "filename", "upload_id", "size",
+    "sha256"}。缺片返回 {"ok": false, "missing": [[s, e), ...]}
+    (HTTP 200, 客户端只补缺口再调); 参数与 init 声明不一致
+    409; 齐了流式算全文件 SHA256, 对不上 400 且保留暂存
+    (可重发坏片覆盖); 对上 os.replace 原子落盘到
+    DELIVERIES_DIR/<label>/<filename>, 清暂存, 返回
+    {"ok", "path", "size"} 并打与 /upload 同格式的 upload ok
+    日志。per-upload 锁串行 complete, 并发重复 complete
+    只有一个成功, 其余见暂存已清报 404。"""
+    label = body.get("worker", "") if isinstance(body, dict) else ""
+    _check_upload_auth(authorization, label,
+                       public=_is_public_request(request))
+    _require_registered_label(label)
+    filename, upload_id, size, sha256 = _parse_bin_fields(body)
+    cdir = _chunk_dir(label, upload_id)
+    with _bin_lock(label, upload_id):
+        meta = _bin_meta_or_404(cdir)
+        if (meta["filename"] != filename or meta["size"] != size
+                or meta["sha256"] != sha256):
+            raise HTTPException(
+                status_code=409,
+                detail="params differ from upload-bin-init")
+        missing = _missing_intervals(meta["received"], size)
+        if missing:
+            return {"ok": False, "missing": missing,
+                    "received_bytes": _received_bytes(meta["received"]),
+                    "size": size}
+        data_path = _bin_data_path(cdir)
+        dest_dir = os.path.join(DELIVERIES_DIR, label)
+        dest = os.path.join(dest_dir, filename)
+        try:
+            if not os.path.isfile(data_path) \
+                    or os.path.getsize(data_path) != size:
+                raise HTTPException(
+                    status_code=409, detail="upload staging corrupt")
+            h = hashlib.sha256()
+            with open(data_path, "rb") as f:
+                while True:
+                    block = f.read(1024 * 1024)
+                    if not block:
+                        break
+                    h.update(block)
+            if not secrets.compare_digest(h.hexdigest(), sha256):
+                raise HTTPException(
+                    status_code=400, detail="sha256 mismatch")
+            os.makedirs(dest_dir, exist_ok=True)
+            if os.path.isdir(dest):
+                raise HTTPException(
+                    status_code=409,
+                    detail="filename is an existing directory")
+            os.replace(data_path, dest)
+            _fsync_dir(dest_dir)
+            shutil.rmtree(cdir, ignore_errors=True)
+        except HTTPException:
+            raise
+        except OSError as e:
+            log.error("upload-bin-complete failed worker=%s file=%s "
+                      "upload_id=%s: %s",
+                      label, filename, upload_id, e)
+            if e.errno == 28:  # ENOSPC
+                raise HTTPException(
+                    status_code=507, detail="insufficient storage")
+            raise HTTPException(status_code=500, detail="write failed")
+        # 暂存已清, 锁条目一并回收 (仍持锁时摘, 后来者新建锁
+        # 只会看到暂存不存在报 404, 不会与本次落盘打架)。
+        with _BIN_LOCKS_GUARD:
+            _BIN_LOCKS.pop((label, upload_id), None)
     host_path = f"{label}/{filename}"
     log.info("upload ok worker=%s file=%s size=%d", label, filename, size)
     return {"ok": True, "path": host_path, "size": size}
@@ -3892,7 +4431,7 @@ except Exception as e:  # noqa: BLE001
 
 
 # --- 公网 app (双监听隔离) ---
-# public_app 只含白名单 13 条 API + 瘦身 health, handler 与内网
+# public_app 只含白名单 17 条 API + 瘦身 health, handler 与内网
 # app 共用同一批函数/状态 (路由对象直接复用); /admin、/config、
 # /debug、根路径、文档等一律不在公网路由表里, 再叠加公网守卫
 # 中间件 (方法+raw_path 精确匹配, 白名单外统一 404)。
