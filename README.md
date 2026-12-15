@@ -16,7 +16,7 @@ Chromium profile（登录态存在 profile 目录里），派单时现起浏览�
 | `login_session.py` | 内嵌网页登录会话：临时 Chromium 登录、一次性登录链接、验证后把会话存进该账号 profile |
 | `pw_engine.py` | 自带发送引擎：Playwright 起带 profile 的 Chromium，开对话页、打字、点发送、验尾巴；含 HTTP 预续签与自动唤醒 |
 | `mh_proxy.py` | 代理工具（归一化、分流、SOCKS 中继） |
-| `Dockerfile` | 自有镜像：Python + Playwright + Chromium，`docker build -t musehub:latest .` |
+| `Dockerfile` | 自有镜像：Python + Playwright + Chromium，GitHub Actions 自动构建发布 `ghcr.io/strongrexue/musehub:latest` |
 | `migrate.py` | 迁移工具（仅旧部署迁移用）：在容器里跑，把种子 cookie 灌进各技师 profile 并验证登录，写 `accounts.json` 登记 |
 | `extract_seed.py` | 迁移工具（仅旧部署迁移用）：在宿主机上跑，从旧的 muse2api `accounts.json` 里导出各技师 cookie 种子 |
 | `leader/` | 领队配置包：账本、派单规则、回单/超时 hook、取文件核对、`install.py` 幂等安装器，见 `leader/README.md`。后端从代码目录的 `leader/` 子目录读它并打包下发（可用 `PMO_LEADER_PACKAGE_DIR` 改路径），不要把真实地址/密钥写进包里 |
@@ -118,7 +118,7 @@ Chromium profile（登录态存在 profile 目录里），派单时现起浏览�
 
 ## 运行方式
 
-- 先打镜像：`docker build -t musehub:latest .`（在放 `Dockerfile` 的目录里，
+- 先打镜像：GitHub Actions 自动构建发布 `ghcr.io/strongrexue/musehub:latest`（在放 `Dockerfile` 的目录里，
   代码含 `leader/` 与 `worker-scripts/` 全部打进镜像，不用挂载代码目录；
   升级靠拉新代码重新 build）。数据放 `./musehub-data`，成品放 `./deliveries`。
 - 账号登录态：每个账号一个 profile 目录 `./musehub-data/profiles/<账号 id>/`，

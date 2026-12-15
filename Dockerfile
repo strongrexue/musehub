@@ -1,7 +1,7 @@
 # musehub 自带镜像：Python + Playwright + Chromium，不依赖 muse2api。
 #
 # 代码打进镜像（/work），朋友部署不用挂载代码目录；
-# 升级靠拉新代码重新 docker build。
+# GitHub Actions 自动构建发布到 GHCR，升级靠 docker compose pull。
 # 依赖：
 #   - curl：代理测试（_run_curl_proxy_test）用。
 #   - Playwright + Chromium：派单浏览器引擎（pw_engine.py）。

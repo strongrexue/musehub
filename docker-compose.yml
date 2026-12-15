@@ -1,15 +1,14 @@
 # musehub 朋友直接部署版
 # 1. 建空目录 ./musehub-data/ 和 ./deliveries/
-# 2. docker build -t musehub:latest .
-# 3. 改下面 ★ 一处，docker compose up -d
-# 4. 内网打开 http://<NAS局域网IP>:18611/admin（admin/admin，首次强制改密）
+# 2. 改下面 ★ 一处，docker compose up -d（自动拉 GHCR 镜像）
+# 3. 内网打开 http://<NAS局域网IP>:18611/admin（admin/admin，首次强制改密）
 #    公网地址在后台「公网地址设置」填
 # Lucky：一条 HTTPS 反代到 http://127.0.0.1:18612，默认关闭连接；
 # 防火墙只放行 Lucky 高位端口。前提：公网 IPv6（或真公网 IPv4）。
 
 services:
   musehub:
-    image: musehub:latest
+    image: ghcr.io/strongrexue/musehub:latest
     container_name: musehub
     init: true
     restart: unless-stopped
