@@ -32,10 +32,10 @@
                "wake_requested", "status", "detail", "ms"}
   POST /upload {"worker": "<label>", "filename": "...", "content_base64": "..."}
                Header: Authorization: Bearer <技师专属 upload key>
-               工人交文件用; 落盘到 <交付目录>/<label>/, 返回绝对路径
+               工人交文件用; 落盘到 /vol1/1000/muse/<label>/, 返回绝对路径
   GET  /download?worker=<label>&filename=<name>
                Header: Authorization: Bearer <技师专属 upload key>
-               工人取文件用 (拼片、跨技师取素材); 只读 <交付目录>/<label>/
+               工人取文件用 (拼片、跨技师取素材); 只读 /vol1/1000/muse/<label>/
   GET  /replies 领队取工人新回复 (轻量队列口, 见 RepliesWatcher)
                Header: Authorization: Bearer <PMO_SEND_KEY>
                返回 {"replies": [{"worker", "label", "text", "at", "id"}],
@@ -317,7 +317,7 @@ def rotate_send_key():
 
 API_KEY = _ensure_send_key_file()
 # --- 技师对照表 + 每技师代理 (workers.json, 面板「节点配置」可改) ---
-# 配置文件: 数据目录 workers.json
+# 配置文件: NAS /vol1/1000/docker/musehub/data/workers.json
 # (容器内 /svcdata/workers.json, 环境变量 PMO_WORKERS_FILE 可改路径),
 # 格式 {"workers": [{"id": "88", "label": "88号技师",
 #                    "proxy": null | {"server": "http://host:port",
@@ -707,7 +707,7 @@ WATCHDOG_INTERVAL = 30.0
 def _frozen_workers():
     """冻结名单 (拒绝自动唤醒的技师 id 集合): 环境变量
     PMO_FROZEN_WORKERS 逗号分隔; 默认空 = 无人冻结。
-    需要冻结时在 compose 里显式写 PMO_FROZEN_WORKERS=7。"""
+    需要冻结某位技师时在 compose 里显式写 PMO_FROZEN_WORKERS=<技师id>（逗号分隔多位）。"""
     raw = os.environ.get("PMO_FROZEN_WORKERS", "")
     return {w.strip() for w in raw.split(",") if w.strip()}
 

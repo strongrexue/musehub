@@ -2579,7 +2579,9 @@ function workerCard(w){
     '<button class="btn sm" data-act="edit" data-wid="' + esc(w.id) + '">编辑</button>' +
     '<button class="btn sm warn" data-act="rotate-key" data-wid="' + esc(w.id) + '">' + (w.upload_key_scope === 'worker' ? '轮换专属 Key' : '生成专属 Key') + '</button>' +
     '<button class="btn sm danger" data-act="remove" data-wid="' + esc(w.id) + '">移除</button>' +
-    '</div><div class="hint-inline" style="margin-top:8px">' + '专属 Key 只存哈希、页面不显示明文；轮换后需重派安装单让技师凭口令取新 Key。只有 key 泄露、技师离队时才需要轮换。' + '</div></div>';
+    '</div><div class="hint-inline" style="margin-top:8px">' + '专属 Key 只存哈希、页面不显示明文；轮换后需重派安装单让技师凭口令取新 Key。只有 key 泄露、技师离队时才需要轮换。' + '</div>' +
+    (w.installed ? '' : '<div class="hint-inline" style="margin-top:8px">还没装好？安装单被安全检查拦住时按顺序处理：① 号主在该技师对话里本人确认后让他继续；② 还不行就重置该对话，再点「重派安装单」（新口令，旧的作废）；③ 仍装不上自检 hook，可先接受无 hook，用一单真实任务证明回单/传文件链路；④ 还不行就「移除」这位技师（账号变回未入编）或删账号后重新添加入编。不要改措辞反复试探安全检查。</div>') +
+    '</div>';
 }
 function unboardedCard(a){
   return '<div class="wcard"><div class="whead"><div class="avatar idle">' + esc(String(a.label).slice(0,1)) + '</div><div class="ainfo">' +
