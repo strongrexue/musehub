@@ -1,69 +1,53 @@
-# musehub 通用部署 compose 文件
-# 用法：docker compose
-#   docker compose up -d
-# 路径说明：
-#   ./musehub-code  放 musehub 的代码（sender、引擎、start.sh，以及
-#                   leader/ 领队配置包、worker-scripts/ 技师常驻脚本子目录）
-#   ./musehub-data  放 musehub 的数据（workers.json、leader.json、key 文件、
-#                   回单队列、accounts.json 登记、各账号 profile）
-#   ./deliveries    成品目录，工人传的文件落在这
-# 前置：先打自有镜像（在放 Dockerfile 的目录里 docker build -t musehub:latest .），
-#      musehub 的代码已经放在 ./musehub-code 目录下。不依赖 muse2api。
-# 敏感值（PMO_SEND_KEY）第一次部署时自己生成一个填进去，不要用别人的。
+# musehub 朋友直接部署版
+#
+# 准备：
+#   1. 拉仓库，代码放进 ./musehub-code/，建空目录 ./musehub-data/ 和 ./deliveries/
+#   2. 打镜像：docker build -t musehub:latest .
+#   3. 只改下面两处（标了 ★），然后 docker compose up -d
+#   4. 内网打开后台 http://<NAS局域网IP>:18611/admin
+#      默认 admin/admin，首次登录强制改密（至少 10 字）
+#
+# Lucky 一条反代就够：Web 主规则高位端口、开 TLS、默认关闭连接；
+# 一条反向代理子规则，后端填 http://127.0.0.1:18612（末尾不加路径）。
+# 不要用 TCP 端口转发代替 Web 反代；防火墙只放行 Lucky 高位端口。
+# 前提：NAS 有公网 IPv6（或真公网 IPv4）；CGNAT 大内网且无 IPv6 入站不成立。
 
 services:
   musehub:
     image: musehub:latest
     container_name: musehub
     init: true
-    restart: always
+    restart: unless-stopped
     ports:
-      # 内网口：后台 + 全部 API。只对局域网/私有网络开放，
-      # 绝不要在路由器上把 18611 映射到公网。
-      - 18611:18611
-      # 公网 API 口：只认白名单 API 路径（服务端守卫），后台不走这里。
-      # 只绑本机回环，供同机 Lucky 反向代理转发；路由器/IPv6 防火墙
-      # 只放行 Lucky 的高位端口，不要直接放行 18612。
+      # 内网口：后台 + 全部 API，只对局域网开放，绝不要映射到公网
+      - "18611:18611"
+      # 公网 API 口：只绑本机回环，供同机 Lucky 反代；后台不走这里
       - "127.0.0.1:18612:18612"
     environment:
       - TZ=Asia/Shanghai
-      # --- sender (号主派单发送器 + 上传口) ---
-      - PMO_LOGIN_WAIT=120
-      - PMO_SEND_PORT=18611
-      # 公网 API 监听端口（直连模式用，见 README；0=禁用）
-      - PMO_PUBLIC_API_PORT=18612
-      # 只走 direct 公网直连（Lucky DDNS 域名 + HTTPS 反代，只放行
-      # API 路径，领队/技师连公网地址、不带隧道代理）。公网地址也
-      # 可在后台「公网地址设置」里填，后台设置优先于环境变量。
+      # ★ 你的公网地址（Lucky DDNS 域名 + 高位端口，HTTPS；
+      #   也可启动后在后台「公网地址设置」里填，后台优先）
       - PMO_PUBLIC_URL=https://<你的公网域名:高位端口>
-      # 发送 key：领队调派单接口用的鉴权，第一次部署时自己生成一串随机字符填这里（至少 32 字，太短会被拒并自动生成新 key）。
-      # 添加领队后自动派的安装单不带 send key，领队凭一次性口令 bootstrap 兑换时才拿到
-      - PMO_SEND_KEY=<自己生成一个，越长越好>
-      # 常驻脚本在代码里的目录（一般不用改）
-      - PMO_WORKER_SCRIPTS_DIR=/work/worker-scripts
-      # 领队配置包目录：添加领队后自动派安装单、领队凭口令下载的包从这里打包下发。
-      # 默认就是代码目录下的 leader/ 子目录（容器内 /work/leader），一般不用改
-      - PMO_LEADER_PACKAGE_DIR=/work/leader
-      # 冻结名单：拒绝自动唤醒的技师 id，逗号分隔；留空 = 无人冻结。
-      # 必须显式保留这一行（哪怕留空），删掉会回退到代码默认冻结名单
-      - PMO_FROZEN_WORKERS=
-      # --- /upload (工人交文件) ---
-      - DELIVERIES_DIR=/deliveries
-      # 成品在宿主机上的实际目录，跟下面 volumes 里 ./deliveries 对应，改 volumes 时这里也要改
-      - DELIVERIES_HOST_DIR=./deliveries
+      # ★ 自己生成至少 32 字随机字符，不要用别人的
+      - PMO_SEND_KEY=<自己生成至少32字随机字符>
     volumes:
-      # musehub 代码（只读），启动脚本 start.sh 在里面
+      # 代码只读挂载，改代码不用重打镜像
       - ./musehub-code:/work:ro
-      # musehub 数据（workers.json、key 文件、回单队列、代理测试结果、
-      # accounts.json 登记、各技师 profile 都在这）
+      # 数据：账号 profile、key、回单队列、登记信息
       - ./musehub-data:/svcdata
-      # 成品目录，工人传的文件落在这，按技师分文件夹
+      # 成品目录，技师传的文件按人分文件夹落在这
       - ./deliveries:/deliveries
-      # 时区文件只读挂载，保证容器里时间是对的
-      - /etc/localtime:/etc/localtime:ro
-      - /etc/timezone:/etc/timezone:ro
-    # Chrome 要用的共享内存，不给够会崩
+    # Chromium 共享内存，不给够会崩
     shm_size: 2gb
-    command:
-      - bash
-      - /work/start.sh
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18611/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    command: ["bash", "/work/start.sh"]

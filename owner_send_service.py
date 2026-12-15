@@ -706,18 +706,15 @@ WATCHDOG_INTERVAL = 30.0
 
 def _frozen_workers():
     """冻结名单 (拒绝自动唤醒的技师 id 集合): 环境变量
-    PMO_FROZEN_WORKERS 逗号分隔; 变量存在但为空 = 无人冻结
-    (朋友部署包 compose 里显式留空)。变量不存在时默认冻结 7 号
-    (本队 7 号重置中, 现网 compose 未设此变量, 行为不变)。"""
-    raw = os.environ.get("PMO_FROZEN_WORKERS")
-    if raw is None:
-        return {"7"}
+    PMO_FROZEN_WORKERS 逗号分隔; 默认空 = 无人冻结。
+    需要冻结时在 compose 里显式写 PMO_FROZEN_WORKERS=7。"""
+    raw = os.environ.get("PMO_FROZEN_WORKERS", "")
     return {w.strip() for w in raw.split(",") if w.strip()}
 
 # --- /upload (工人交文件) ---
+# 容器内交付目录 (compose volumes 映射到宿主机); 上传返回相对路径
+# <label>/<filename>, 不暴露宿主机真实路径, 不需要 DELIVERIES_HOST_DIR。
 DELIVERIES_DIR = os.environ.get("DELIVERIES_DIR", "/deliveries")
-# 汇报给调用方的落盘绝对路径前缀 (宿主机视角); 容器内写盘用 DELIVERIES_DIR。
-DELIVERIES_HOST_DIR = os.environ.get("DELIVERIES_HOST_DIR", "./deliveries")
 # 旧全局上传 key 已作废 (2026-12-15): 不再加载任何全局 key,
 # /report /upload 等只认每技师专属 key (哈希/旧明文兼容读)。
 
@@ -2926,8 +2923,7 @@ def health(request: Request,
         "upload": {"configured": any(
                        c.get("upload_key_hash") or c.get("upload_key")
                        for c in get_workers().values()),
-                   "deliveries_dir": DELIVERIES_DIR,
-                   "deliveries_host_dir": DELIVERIES_HOST_DIR},
+                   "deliveries_dir": DELIVERIES_DIR},
         "reports": {"queued": REPORTS.queued_count()},
         "watchers": WATCHER.snapshot(),
     }
@@ -2980,7 +2976,7 @@ def upload(body: dict, request: Request,
     except Exception as e:  # noqa: BLE001
         log.error("upload failed worker=%s file=%s: %s", label, filename, e)
         raise HTTPException(status_code=500, detail="write failed")
-    host_path = f"{DELIVERIES_HOST_DIR}/{label}/{filename}"
+    host_path = f"{label}/{filename}"
     log.info("upload ok worker=%s file=%s size=%d", label, filename, len(data))
     return {"ok": True, "path": host_path}
 
@@ -3198,7 +3194,7 @@ def upload_complete(body: dict, request: Request,
         log.error("upload-complete failed worker=%s file=%s upload_id=%s: %s",
                   label, filename, upload_id, e)
         raise HTTPException(status_code=500, detail="write failed")
-    host_path = f"{DELIVERIES_HOST_DIR}/{label}/{filename}"
+    host_path = f"{label}/{filename}"
     log.info("upload ok worker=%s file=%s size=%d", label, filename, size)
     return {"ok": True, "path": host_path, "size": size}
 
