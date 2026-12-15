@@ -3,29 +3,39 @@
 
 背景: 中转站派单会被工人 Muse 的平台安全检查拦, 因为任务是中转站
 文件、属于外部指令; 但号主本人在工人自己对话里亲口说的指令是可信
-来源, 不会被拦。本服务复用 muse2api 的引擎做法: 拿工人自己的会话
-cookie 起常驻无头浏览器, 打开该工人账号的 muse.ai, 在与号主的主对
-话里打字发送, 消息以号主本人身份出现在工人对话里。
+来源, 不会被拦。本服务拿工人自己的会话起无头浏览器, 打开该工人
+账号的 muse.ai, 在与号主的主对话里打字发送, 消息以号主本人身份
+出现在工人对话里。浏览器引擎是自带的 pw_engine.py (Playwright)，
+每个技师一个 Chromium profile，不依赖 muse2api。
 
 关键定位 (2026-12-07 实测):
 - 主号 ('muse') 的 muse.ai 侧边栏里没有工人对话; 每个工人都有自己
   独立的 muse.ai 会话 (独立账号、独立 Chrome 窗口)。
-- 所以发给某工人, 必须用该工人自己的会话 (accounts.json 里对应
-  label), 打开 https://muse.ai/ (首页即最近对话 = 与号主的主对话),
+- 所以发给某工人, 必须用该工人自己的会话 (该技师 profile 里的登录态),
+  打开 https://muse.ai/ (首页即最近对话 = 与号主的主对话),
   再打字发送。消息在工人侧显示为 User message。
 
-与一次性脚本 (send_owner_message.py) 的区别: 本服务常驻一个
-Chromium, 浏览器只起一次; 发送串行加锁, 一次只发一条; 发完校验
-输入框已空且消息已出现在对话里。浏览器崩了或会话失效时自动恢复
-(重起浏览器、重注 cookie)。
+与一次性脚本 (send_owner_message.py) 的区别: 本服务常驻 FastAPI,
+每次派单起一个带该技师 profile 的 Chromium, 用完即关; 发送串行
+加锁, 一次只发一条; 发完校验输入框已空且消息已出现在对话里。
+浏览器起不来或会话失效时返回明确错误 (不静默重试到别的号)。
 
 接口 (调用方 = PMO leader):
   POST /send   {"worker": "88"|"1"|"2", "message": "..."}
                Header: Authorization: Bearer <PMO_SEND_KEY>
                返回 {"ok", "verified", "worker", "label", "detail"}
+  POST /wake   {"worker": "88"|"1"|"2"|...} (自动唤醒用, 不发消息)
+               Header: Authorization: Bearer <PMO_SEND_KEY>
+               只唤醒该技师的云端 VM (HTTP 续签 + /api/hatch/vm/wake),
+               不开对话页、不发可见消息、不动账本、不计派单; 同一技师
+               5 分钟内只唤一次, 冻结名单 (PMO_FROZEN_WORKERS) 中的技师拒绝。返回 {"ok", "wake_ok",
+               "wake_requested", "status", "detail", "ms"}
   POST /upload {"worker": "<label>", "filename": "...", "content_base64": "..."}
-               Header: Authorization: Bearer <PMO_UPLOAD_KEY>
-               工人交文件用; 落盘到 /vol1/1000/muse/<label>/, 返回绝对路径
+               Header: Authorization: Bearer <技师专属 upload key>
+               工人交文件用; 落盘到 <交付目录>/<label>/, 返回绝对路径
+  GET  /download?worker=<label>&filename=<name>
+               Header: Authorization: Bearer <技师专属 upload key>
+               工人取文件用 (拼片、跨技师取素材); 只读 <交付目录>/<label>/
   GET  /replies 领队取工人新回复 (轻量队列口, 见 RepliesWatcher)
                Header: Authorization: Bearer <PMO_SEND_KEY>
                返回 {"replies": [{"worker", "label", "text", "at", "id"}],
@@ -40,9 +50,9 @@ Chromium, 浏览器只起一次; 发送串行加锁, 一次只发一条; 发完�
                不认领队自己发的号主消息 (user 气泡)。
                盯对话是只读, 不发消息; 与 /send 共用会话文件但用
                独立的浏览器与上下文, 互不干扰。
-  POST /report {"worker": "<label>", "code": "<暗号>",
+  POST /report {"worker": "<label>", "code": "<参考值>" (可选),
                "result": "<简短结果>", "file": "<文件名>" (可选)}
-               Header: Authorization: Bearer <PMO_UPLOAD_KEY> (与 /upload 同 key)
+               Header: Authorization: Bearer <技师专属 upload key> (与 /upload 同 key)
                工人干完活自己推回单; 返回 {"ok", "id", "duplicate"}
   GET  /config/workers 领队取技师对照表 + 每技师代理 (面板「节点配置」
                的生效配置); Header: Authorization: Bearer <PMO_SEND_KEY>
@@ -61,36 +71,48 @@ Chromium, 浏览器只起一次; 发送串行加锁, 一次只发一条; 发完�
                Header: Authorization: Bearer <PMO_SEND_KEY>
                返回 {"reports": [{"worker", "code", "result", "file",
                                   "at", "id"}]}
+  POST /leader/bootstrap {"token": "<领队一次性口令>"}
+               领队兑换配置: 发送 key + 配置包 (leader/ 打包, SHA256)
+               + 脱敏名册; 口令哈希存储、绑定领队账号、单次、30 分钟
+  POST /leader/confirm   Bearer <PMO_SEND_KEY> 领队装完确认/回报失败
+  GET  /leader/package   Bearer <PMO_SEND_KEY> 下载领队配置包 zip
+  GET  /leader/download  Bearer <PMO_SEND_KEY> 领队只读取交付文件
+  GET  /leader/files     Bearer <PMO_SEND_KEY> 领队列交付目录
   GET  /health 服务与浏览器状态 (无需鉴权, 不含任何机密)
   GET  /      服务信息
 
-部署: NAS Dockge 常驻容器, 复用 muse2api:latest 镜像 (内含 Chromium
-和 MuseEngine, 不新编镜像、不动正在跑的 muse2api 容器), 端口 18611。
-只读挂载会话数据 /nasdata/accounts.json, 只读、不写回、不做保活续期
-(保活续期仍由 muse2api 自己做)。
+部署: NAS Dockge 常驻容器, 自带镜像 (Python + Playwright + Chromium),
+端口 18611。不依赖 muse2api：浏览器引擎是 pw_engine.py (Playwright)，
+每个技师一个 Chromium profile（/svcdata/profiles/<worker-id>/），
+登录态存在 profile 里；账号只登记在 /svcdata/accounts.json（id/label/
+profile，不含 cookie）。发送前先 HTTP 续签会话 + 唤醒 VM。
 中转站 (relay, 18700) 已于 2026-12-07 停用: start.sh 不再起它,
 relay.db 与 relay 代码保留在磁盘上归档, 本服务不再依赖中转站。
 绝不打印 cookie 值、绝不记录消息全文。
 """
 import base64
 import hashlib
+import io
 import json
 import logging
+import math
 import os
 import re
 import secrets
+import shutil
 import subprocess
-import sys
 import threading
 import time
 import urllib.request
+import zipfile
+from collections import deque
 from datetime import datetime, timedelta, timezone
+from urllib.parse import unquote_to_bytes, urlparse
 
-sys.path.insert(0, "/app")
-from config import Config
-from engine import MuseEngine, MuseAuthError, MuseGenerationError, MuseProxyError
-from proxy import normalize_server, split_proxy_url
-from cdp import CDP
+from mh_proxy import normalize_server, split_proxy_url
+from pw_engine import (
+    MuseAuthError, MuseGenerationError, MuseProxyError,
+    MuseSessionUnavailable, PlaywrightSender)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -99,8 +121,115 @@ logging.basicConfig(
 )
 log = logging.getLogger("pmo-owner-dispatch")
 
-SESSION_FILE = os.environ.get("PMO_SESSION_FILE", "/nasdata/accounts.json")
+# --- 账号登记 + profile 根目录 ---
+# 账号登记在 /svcdata/accounts.json（只含 id/label/enabled/profile，
+# 不含 cookie；cookie 只活在 Chromium profile 里）。profile 是
+# Chromium 的 user-data-dir，每技师一个，登录态由浏览器自己持久化。
+# 兼容旧名：admin.py 读 g["LOCAL_ACCOUNTS_FILE"]，见下面定义。
+ACCOUNTS_FILE = os.environ.get("PMO_ACCOUNTS_FILE", "/svcdata/accounts.json")
+PROFILES_ROOT = os.environ.get("PMO_PROFILES_ROOT", "/svcdata/profiles")
+# 页面就绪等待（MUSE2API_LOGIN_WAIT 是旧 compose 的名字，仍认）。
+LOGIN_WAIT = int(os.environ.get(
+    "PMO_LOGIN_WAIT", os.environ.get("MUSE2API_LOGIN_WAIT", "120")))
 PORT = int(os.environ.get("PMO_SEND_PORT", "18611"))
+
+
+def _env_int(name, default, minimum=None):
+    """环境变量整数解析: 缺失/坏值/低于下限时回退 default, 不让
+    一个写错的环境变量拖垮整个服务启动。"""
+    try:
+        v = int(str(os.environ.get(name, "")).strip())
+    except (TypeError, ValueError):
+        return default
+    if minimum is not None and v < minimum:
+        return default
+    return v
+
+
+# --- 直连模式 / 公网监听 (双监听隔离) ---
+# 内网 app (PORT, 默认 18611) 保留全部路由 (含 /admin); public_app
+# (PUBLIC_API_PORT, 默认 18612, 0=禁用) 只挂白名单 API, 供 Lucky
+# 把公网 HTTPS 请求转发进来。两个 app 同进程、共享同一套 handler
+# 与状态, 区别只在路由集合 + 公网守卫中间件 (见文件末尾)。
+# 访问模式只保留 direct 公网连接 (2026-12-15 DBOND 定版撤掉
+# Tailscale 线): 对外地址用 public_url (https), 不用任何隧道代理。
+# access.json 只存 public_url; 旧文件里的 mode 字段忽略。
+MIN_KEY_LEN = 32
+PUBLIC_API_PORT = _env_int("PMO_PUBLIC_API_PORT", 18612, minimum=0)
+ACCESS_FILE = os.environ.get("PMO_ACCESS_FILE", "/svcdata/access.json")
+ACCESS_MODES = ("direct",)
+# 单文件总量配额 (/upload 解码后 / 分片拼装后), 默认 512MiB。
+MAX_FILE_BYTES = _env_int("PMO_MAX_FILE_BYTES", 512 * 1024 * 1024,
+                          minimum=1)
+
+
+def _valid_key(k):
+    """key 是否达到最小长度 (短 key 视为未配置, 不认)。"""
+    return isinstance(k, str) and len(k) >= MIN_KEY_LEN
+
+
+def _validate_public_url(public_url, mode):
+    """校验对外地址并返回归一化值 (去尾斜杠); 不合法抛 ValueError。
+    必须 https (localhost/127.0.0.1/::1 允许 http, 供本地测);
+    拒绝带账号密码/片段的地址 (凭据不该进配置与安装单)。"""
+    url = str(public_url or "").strip().rstrip("/")
+    if not url:
+        raise ValueError("direct 模式必须填写公网地址 (https)")
+    p = urlparse(url)
+    if p.scheme not in ("http", "https") or not p.hostname:
+        raise ValueError("公网地址必须是完整的 http(s) 地址")
+    if p.username or p.password or p.fragment:
+        raise ValueError("公网地址不能带账号密码或 # 片段")
+    if p.scheme != "https" \
+            and p.hostname not in ("localhost", "127.0.0.1", "::1"):
+        raise ValueError("direct 模式公网地址必须用 https")
+    return url
+
+
+def get_access_config():
+    """当前访问配置 {mode, public_url}: mode 恒为 direct (只保留
+    公网连接); public_url 先读 ACCESS_FILE, 文件无值回退环境
+    PMO_PUBLIC_URL。旧 access.json 里的 mode 字段直接忽略。"""
+    public_url = ""
+    try:
+        with open(ACCESS_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            public_url = str(d.get("public_url") or "").strip()
+    except Exception:  # noqa: BLE001
+        pass
+    if not public_url:
+        public_url = os.environ.get("PMO_PUBLIC_URL", "").strip()
+    return {"mode": "direct", "public_url": public_url.rstrip("/")}
+
+
+def save_access_config(mode, public_url):
+    """保存访问配置到 ACCESS_FILE (原子写 + 600 权限), 返回保存值。
+    mode/public_url 不合法抛 ValueError (调用方转 400)。"""
+    mode = str(mode or "direct").strip()
+    if mode not in ACCESS_MODES:
+        raise ValueError("只保留 direct 公网连接, mode 只能是 direct")
+    public_url = _validate_public_url(public_url, mode)
+    cfg = {"mode": mode, "public_url": public_url}
+    parent = os.path.dirname(os.path.abspath(ACCESS_FILE))
+    os.makedirs(parent, exist_ok=True)
+    tmp = ACCESS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, ACCESS_FILE)
+    return cfg
+
+
+def effective_access():
+    """当前生效的对外访问方式 {mode, url, proxy, public_url}:
+    恒为 direct: url=public_url, proxy="" (公网 HTTPS 直连,
+    不走隧道代理)。安装单/bootstrap/onboard 共用此口径。"""
+    cfg = get_access_config()
+    return {"mode": "direct", "url": cfg["public_url"], "proxy": "",
+            "public_url": cfg["public_url"]}
+
+
 # --- 发送 key (PMO_SEND_KEY): 文件是唯一事实来源 ---
 # 解析: /svcdata/send-key.txt 有值就用它; 没有则用环境变量 PMO_SEND_KEY
 # 落盘; 再没有则自动生成并落盘 (600 权限)。容器第一次启动没有 key
@@ -110,48 +239,66 @@ PORT = int(os.environ.get("PMO_SEND_PORT", "18611"))
 SEND_KEY_FILE = os.environ.get("PMO_SEND_KEY_FILE", "/svcdata/send-key.txt")
 
 
-def _ensure_send_key_file():
-    """保证 send-key 文件存在, 返回当前发送 key。
-    文件有值 -> 用文件; 否则用环境变量落盘; 再没有则生成并落盘。"""
+def _read_send_key_file():
     try:
         with open(SEND_KEY_FILE, encoding="utf-8") as f:
-            k = f.read().strip()
-        if k:
-            return k
+            return f.read().strip()
     except Exception:  # noqa: BLE001
-        pass
-    k = os.environ.get("PMO_SEND_KEY", "").strip() or secrets.token_urlsafe(32)
+        return ""
+
+
+def _write_send_key_file(k):
+    tmp = SEND_KEY_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(k)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, SEND_KEY_FILE)
+
+
+def _ensure_send_key_file():
+    """保证 send-key 文件存在且达标, 返回当前发送 key。
+    文件 key 够长 -> 用文件; 否则用够长的环境变量落盘; 再没有
+    (含文件/env 里的 key 短于 MIN_KEY_LEN, 视为未配置) 则生成
+    新 key 落盘并警告 (日志绝不记 key 本身)。短 key 不再被认,
+    避免弱 key 在公网监听上被爆破。"""
+    k = _read_send_key_file()
+    if _valid_key(k):
+        return k
+    if k:
+        log.warning("send key in file too short (<%d chars); "
+                    "treating as unconfigured and regenerating",
+                    MIN_KEY_LEN)
+    env_k = os.environ.get("PMO_SEND_KEY", "").strip()
+    if _valid_key(env_k):
+        k = env_k
+    else:
+        if env_k:
+            log.warning("PMO_SEND_KEY too short (<%d chars); "
+                        "treating as unconfigured and generating a new key",
+                        MIN_KEY_LEN)
+        k = secrets.token_urlsafe(32)
     try:
-        tmp = SEND_KEY_FILE + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(k)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, SEND_KEY_FILE)
+        _write_send_key_file(k)
     except Exception as e:  # noqa: BLE001
         log.warning("send key file unwritable (%s): %s", SEND_KEY_FILE, e)
     return k
 
 
 def get_send_key():
-    """当前发送 key (动态读文件, 轮换后立即生效, 不用重启)。"""
-    try:
-        with open(SEND_KEY_FILE, encoding="utf-8") as f:
-            k = f.read().strip()
-        if k:
-            return k
-    except Exception:  # noqa: BLE001
-        pass
-    return os.environ.get("PMO_SEND_KEY", "").strip()
+    """当前发送 key (动态读文件, 轮换后立即生效, 不用重启)。
+    文件/env 里的短 key (<MIN_KEY_LEN) 视为未配置, 返回空串;
+    启动时 _ensure_send_key_file 已把短 key 换成生成的新 key。"""
+    k = _read_send_key_file()
+    if _valid_key(k):
+        return k
+    env_k = os.environ.get("PMO_SEND_KEY", "").strip()
+    return env_k if _valid_key(env_k) else ""
 
 
 def get_send_key_source():
-    """发送 key 的来源: file (已落盘) 或 env (仅环境变量)。"""
-    try:
-        with open(SEND_KEY_FILE, encoding="utf-8") as f:
-            if f.read().strip():
-                return "file"
-    except Exception:  # noqa: BLE001
-        pass
+    """发送 key 的来源: file (已落盘且达标) 或 env (仅环境变量)。"""
+    if _valid_key(_read_send_key_file()):
+        return "file"
     return "env"
 
 
@@ -170,7 +317,7 @@ def rotate_send_key():
 
 API_KEY = _ensure_send_key_file()
 # --- 技师对照表 + 每技师代理 (workers.json, 面板「节点配置」可改) ---
-# 配置文件: NAS /vol1/1000/docker/musehub/data/workers.json
+# 配置文件: 数据目录 workers.json
 # (容器内 /svcdata/workers.json, 环境变量 PMO_WORKERS_FILE 可改路径),
 # 格式 {"workers": [{"id": "88", "label": "88号技师",
 #                    "proxy": null | {"server": "http://host:port",
@@ -184,45 +331,72 @@ API_KEY = _ensure_send_key_file()
 # 没单且能联系上=待命, 联系不上=离线), 不让手动改; 缺省待命。
 # workers.json 里存的 status 只是遗留数据, 不显示也不影响。
 # proxy 为空 = 直连; 有值 = 派给该技师时浏览器经该代理访问 muse.ai
-# (复用 MuseEngine 自带的按页代理: proxy_resolver + HTTPProxyRelay,
-# 代理失败报 MuseProxyError, 不回退直连)。
+# (Playwright 按上下文设代理，代理失败报 MuseProxyError，不回退直连)。
 # 缺文件/坏文件/空配置时回退到下面的写死默认值, 现有派单不受影响。
 # 配置每次使用时重新读文件, 面板改完立即生效, 不用重启容器。
-# 注意: 代理密码存在 workers.json 里 (NAS 私有卷, 写时 600 权限),
-# 与 muse2api 把账号代理存在 accounts.json 里的做法一致。
+# 注意: 代理密码存在 workers.json 里 (NAS 私有卷, 写时 600 权限)。
 DEFAULT_WORKERS = {
     "88": {"label": "88号技师", "proxy": None, "upload_key": "",
+           "upload_key_hash": "",
            "personality": "", "position": "", "responsibilities": "",
            "status": "待命", "notes": ""},
     "1": {"label": "1号技师", "proxy": None, "upload_key": "",
+          "upload_key_hash": "",
           "personality": "", "position": "", "responsibilities": "",
           "status": "待命", "notes": ""},
     "2": {"label": "2号技师", "proxy": None, "upload_key": "",
+          "upload_key_hash": "",
           "personality": "", "position": "", "responsibilities": "",
           "status": "待命", "notes": ""},
 }
-# 上传 key: 全局 PMO_UPLOAD_KEY 是标准用法 (三个技师共用同一个,
-# 后台显示和轮换的都是它)。workers.json 里若有某个技师自己的
-# upload_key, /upload 与 /report 鉴权时也认 (向后兼容, 不中断);
-# 但后台不再生成、不再显示、不再轮换单个技师的 key,
-# 新入编的技师也不再自动生成专属 key。
+# 上传 key (直连硬化后): 每技师独立专属 key 是公网监听上唯一认的
+# 上传凭据, workers.json 只存其 SHA-256 哈希 (upload_key_hash),
+# 明文只在签发/兑换时返回一次。旧 upload_key 明文字段保留兼容读
+# (存量技师不断), 签发新 key 时清掉。旧全局上传 key 已于
+# 2026-12-15 作废: 内网与公网都不再认, 只认每技师专属 key。
+# 哈希与明文绝不返回给领队
+# (_public_worker 只给 has_upload_key 布尔)。
+_WORKERS_LOCK = threading.RLock()
+_UPLOAD_KEY_HASH_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _new_upload_key():
     return "up_" + secrets.token_urlsafe(32)
 
 
+def _hash_upload_key(key):
+    return hashlib.sha256(str(key).encode("utf-8")).hexdigest()
+
+
+def _norm_upload_key_hash(raw):
+    """upload_key_hash 归一化: 只认 64 位小写 hex, 其它视为无。"""
+    if isinstance(raw, str):
+        h = raw.strip().lower()
+        if _UPLOAD_KEY_HASH_RE.match(h):
+            return h
+    return ""
+
+
+def issue_worker_upload_key(wid):
+    """给某技师签发新的专属上传 key: 只存哈希、清旧明文字段,
+    返回明文一次 (调用方转交后不再可查)。技师不存在返回 None。
+    旧专属 key (哈希/明文) 随即失效。"""
+    with _WORKERS_LOCK:
+        workers = get_workers()
+        if wid not in workers:
+            return None
+        k = _new_upload_key()
+        workers[wid]["upload_key_hash"] = _hash_upload_key(k)
+        workers[wid]["upload_key"] = ""
+        save_workers_config(workers)
+        return k
+
+
 def rotate_worker_upload_key(wid):
-    """只轮换一个技师的专属上传 key, 返回新 key (调用方只返回打码版)。
-    全局上传 key 与其他技师的 key 不受影响。
-    注意: 后台已不再用这个函数 (上传 key 全局共用), 仅留作兼容。"""
-    workers = get_workers()
-    if wid not in workers:
-        return None
-    k = _new_upload_key()
-    workers[wid]["upload_key"] = k
-    save_workers_config(workers)
-    return k
+    """轮换一个技师的专属上传 key (与签发同义: 生成新 key、
+    只存哈希、清旧明文、返回明文一次)。其他技师不受影响;
+    技师不存在返回 None。"""
+    return issue_worker_upload_key(wid)
 # 档案字段 (只做展示与以后按岗位分工派单的依据; 派单只用 label + proxy)。
 PROFILE_FIELDS = ("personality", "position", "responsibilities",
                   "status", "notes")
@@ -299,7 +473,10 @@ def _workers_from_obj(obj):
         aid = it.get("account_id")
         out[wid] = {"label": label, "proxy": proxy,
                     "upload_key": uk if isinstance(uk, str) else "",
+                    "upload_key_hash": _norm_upload_key_hash(
+                        it.get("upload_key_hash")),
                     "account_id": aid if isinstance(aid, str) else "",
+                    "installed": bool(it.get("installed")),
                     **profile}
     return out or None
 
@@ -320,27 +497,57 @@ def get_workers():
     return {w: dict(v) for w, v in DEFAULT_WORKERS.items()}
 
 
+def _existing_worker_secrets():
+    """现存 workers.json 里每技师的 (upload_key_hash, upload_key),
+    供 save 时保住调用方没带上的凭据字段 (round-trip 不洗 key)。
+    读不到返回 {}。"""
+    try:
+        with open(WORKERS_FILE, encoding="utf-8") as f:
+            cfg = _workers_from_obj(json.load(f)) or {}
+    except Exception:  # noqa: BLE001
+        return {}
+    return {wid: (c.get("upload_key_hash") or "",
+                  c.get("upload_key") or "")
+            for wid, c in cfg.items()}
+
+
 def save_workers_config(workers):
     """写 workers.json (原子写 + 600 权限)。workers:
-    {id: {"label", "proxy", "upload_key", "account_id"}}，
-    调用方须已校验过。
-    upload_key 只在有专属 key 时才写进文件; 全局共用 (空) 时不写,
-    不留空字符串 (空串 = 走全局 key, 写不写一个意思)。
-    读的时候缺字段也认 (见 _workers_from_obj)。"""
-    items = []
-    for wid, v in workers.items():
-        it = {"id": wid, "label": v["label"], "proxy": v["proxy"],
-              "account_id": v.get("account_id") or "",
-              **_normalize_profile(v)}
-        if v.get("upload_key"):
-            it["upload_key"] = v["upload_key"]
-        items.append(it)
-    tmp = WORKERS_FILE + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump({"workers": items}, f, ensure_ascii=False)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, WORKERS_FILE)
-    return workers
+    {id: {"label", "proxy", "upload_key", "upload_key_hash",
+    "account_id"}}, 调用方须已校验过。
+    凭据保全: 调用方没带 upload_key_hash 时从现存文件保留
+    (面板/后台 round-trip 不会把专属 key 洗掉); 调用方带了新
+    哈希 (签发/轮换) 时以新哈希为准且不复活旧明文。明文
+    upload_key 只在兼容期有值时写, 哈希有值时写哈希。"""
+    with _WORKERS_LOCK:
+        existing = _existing_worker_secrets()
+        items = []
+        for wid, v in workers.items():
+            it = {"id": wid, "label": v["label"], "proxy": v["proxy"],
+                  "account_id": v.get("account_id") or "",
+                  **_normalize_profile(v)}
+            new_hash = _norm_upload_key_hash(v.get("upload_key_hash"))
+            old_hash, old_plain = existing.get(wid, ("", ""))
+            final_hash = new_hash or old_hash
+            if new_hash:
+                # 签发/轮换: 明文以调用方给的为准 (签发时为空,
+                # 即清掉旧明文, 绝不从旧文件复活)。
+                final_plain = v.get("upload_key") or ""
+            else:
+                final_plain = v.get("upload_key") or old_plain
+            if final_hash:
+                it["upload_key_hash"] = final_hash
+            if final_plain:
+                it["upload_key"] = final_plain
+            if v.get("installed"):
+                it["installed"] = True
+            items.append(it)
+        tmp = WORKERS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"workers": items}, f, ensure_ascii=False)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, WORKERS_FILE)
+        return workers
 
 
 # --- 代理连通性测试 (/config/test-proxy) ---
@@ -491,32 +698,28 @@ def _run_curl_proxy_test(proxy):
 MAX_MESSAGE_LEN = 20000
 SEND_LOCK_TIMEOUT = 300.0
 SEND_DEADLINE = 300.0
+# 自动唤醒服务端护栏：同一技师两次唤醒至少间隔 5 分钟（领队侧另有
+# 30 分钟限流；这里是底线，防止误调或循环调用反复起浏览器）。
+WAKE_MIN_INTERVAL_S = 300.0
 WATCHDOG_INTERVAL = 30.0
+
+
+def _frozen_workers():
+    """冻结名单 (拒绝自动唤醒的技师 id 集合): 环境变量
+    PMO_FROZEN_WORKERS 逗号分隔; 变量存在但为空 = 无人冻结
+    (朋友部署包 compose 里显式留空)。变量不存在时默认冻结 7 号
+    (本队 7 号重置中, 现网 compose 未设此变量, 行为不变)。"""
+    raw = os.environ.get("PMO_FROZEN_WORKERS")
+    if raw is None:
+        return {"7"}
+    return {w.strip() for w in raw.split(",") if w.strip()}
 
 # --- /upload (工人交文件) ---
 DELIVERIES_DIR = os.environ.get("DELIVERIES_DIR", "/deliveries")
 # 汇报给调用方的落盘绝对路径前缀 (宿主机视角); 容器内写盘用 DELIVERIES_DIR。
-DELIVERIES_HOST_DIR = os.environ.get("DELIVERIES_HOST_DIR", "/vol1/1000/muse")
-UPLOAD_KEY_FILE = os.environ.get("PMO_UPLOAD_KEY_FILE",
-                                 "/svcdata/upload-key.txt")
-
-
-def _load_upload_key():
-    """PMO_UPLOAD_KEY: 环境变量优先, 否则读 600 密钥文件; 都没有则返回 ''。"""
-    env_key = os.environ.get("PMO_UPLOAD_KEY", "").strip()
-    if env_key:
-        return env_key
-    try:
-        with open(UPLOAD_KEY_FILE, encoding="utf-8") as f:
-            return f.read().strip()
-    except Exception as e:  # noqa: BLE001
-        log.warning("upload key file unreadable (%s): %s", UPLOAD_KEY_FILE, e)
-        return ""
-
-
-UPLOAD_KEY = _load_upload_key()
-if not UPLOAD_KEY:
-    log.warning("PMO_UPLOAD_KEY not configured; /upload will answer 503")
+DELIVERIES_HOST_DIR = os.environ.get("DELIVERIES_HOST_DIR", "./deliveries")
+# 旧全局上传 key 已作废 (2026-12-15): 不再加载任何全局 key,
+# /report /upload 等只认每技师专属 key (哈希/旧明文兼容读)。
 
 # --- 一次性入编口令 (技师取上传 key 用) ---
 # 新入编技师没有上传 key, key 不能发聊天。后台生成一个一次性口令
@@ -526,12 +729,19 @@ if not UPLOAD_KEY:
 ONBOARD_TOKENS_FILE = os.environ.get("PMO_ONBOARD_TOKENS_FILE",
                                      "/svcdata/onboard-tokens.json")
 ONBOARD_TOKEN_TTL_S = 600  # 10 分钟
-_onboard_tokens_lock = threading.Lock()
+# RLock: /onboard 兑换时要整段持锁 (校验+核销+发专属 key 原子化),
+# 内部 _peek/_redeem 还会再拿同一把锁。
+_onboard_tokens_lock = threading.RLock()
+
+
+def _hash_onboard_token(token):
+    return hashlib.sha256(token.strip().encode("utf-8")).hexdigest()
 
 
 def _load_onboard_tokens():
-    """读一次性口令表: {token: {worker, label, created_at, expires_at, used}}。
-    读不到/坏了返回 {}。"""
+    """读一次性口令表: {sha256_hex: {worker, label, created_at,
+    expires_at, used}}。只存哈希 (与领队口令同款), 明文只在签发
+    时返回一次; 旧版明文条目兼容兑换一次后删除。读不到返回 {}。"""
     try:
         with open(ONBOARD_TOKENS_FILE, encoding="utf-8") as f:
             data = json.load(f)
@@ -552,43 +762,384 @@ def _save_onboard_tokens(tokens):
 
 
 def _issue_onboard_token(worker, label, ttl_s=ONBOARD_TOKEN_TTL_S):
-    """生成一个一次性入编口令, 存表, 返回口令原文 (只返回一次, 调用方负责转交)。
-    顺手清掉已过期/已用的, 表不无限长大。"""
+    """生成一个一次性入编口令, 只存哈希, 返回口令原文 (只返回
+    一次, 调用方负责转交)。签发新口令作废该技师之前未用的旧
+    口令 (与领队口令同款: 以最新一条安装单为准, 旧单里的口令
+    随之失效); 顺手清掉已过期/已用的, 表不无限长大。"""
     token = secrets.token_urlsafe(24)
     now = time.time()
     with _onboard_tokens_lock:
-        tokens = _load_onboard_tokens()
-        tokens = {t: r for t, r in tokens.items()
-                  if not r.get("used") and r.get("expires_at", 0) > now}
-        tokens[token] = {"worker": worker, "label": label,
-                         "created_at": now, "expires_at": now + ttl_s,
-                         "used": False}
+        tokens = {t: r for t, r in _load_onboard_tokens().items()
+                  if isinstance(r, dict) and not r.get("used")
+                  and r.get("expires_at", 0) > now
+                  and r.get("worker") != worker}
+        tokens[_hash_onboard_token(token)] = {
+            "worker": worker, "label": label,
+            "created_at": now, "expires_at": now + ttl_s, "used": False}
         _save_onboard_tokens(tokens)
     return token
 
 
-def _redeem_onboard_token(token):
-    """校验并核销一次性口令: 存在、未用、未过期才返回记录 (并标为已用),
-    否则返回 None。口令本身不记日志。"""
+def _find_onboard_token(tokens, token):
+    """在口令表里找条目, 返回 (表内键, 记录, 是否旧明文条目)。
+    先按哈希查 (现行格式), 再按明文查 (旧版兼容)。"""
+    h = _hash_onboard_token(token)
+    rec = tokens.get(h)
+    if isinstance(rec, dict):
+        return h, rec, False
+    rec = tokens.get(token.strip())
+    if isinstance(rec, dict):
+        return token.strip(), rec, True
+    return None, None, False
+
+
+def _peek_onboard_token(token):
+    """只校验不核销: 存在、未用、未过期才返回记录副本。
+    /onboard 先用它确认技师还在, 技师已不存在时报 409 且
+    不核销 (有效期内把技师加回来, 同一口令还能再兑)。"""
     if not isinstance(token, str) or not token.strip():
         return None
-    token = token.strip()
+    with _onboard_tokens_lock:
+        _key, rec, _legacy = _find_onboard_token(
+            _load_onboard_tokens(), token)
+        if not rec or rec.get("used") \
+                or rec.get("expires_at", 0) <= time.time():
+            return None
+        return dict(rec)
+
+
+def _redeem_onboard_token(token):
+    """校验并核销一次性口令: 存在、未用、未过期才返回记录,
+    否则返回 None。哈希条目标已用; 旧明文条目兑换一次后
+    直接删除 (明文不再留在盘上)。口令本身不记日志。"""
+    if not isinstance(token, str) or not token.strip():
+        return None
     with _onboard_tokens_lock:
         tokens = _load_onboard_tokens()
-        rec = tokens.get(token)
+        key, rec, legacy = _find_onboard_token(tokens, token)
         if not rec:
+            return None
+        now = time.time()
+        if rec.get("used") or rec.get("expires_at", 0) <= now:
+            return None
+        if legacy:
+            del tokens[key]
+        else:
+            rec["used"] = True
+            rec["used_at"] = now
+        _save_onboard_tokens(tokens)
+        return dict(rec)
+
+
+# --- 领队自动配置 (bootstrap 一次性口令 + 配置包 + 确认) ---
+# 与技师入编同款思路, 作用域完全分开: 技师口令走 /onboard 取上传 key,
+# 领队口令走 /leader/bootstrap 取发送 key + 领队配置包 + 脱敏名册。
+# 领队口令只存 SHA-256 哈希 (不存明文), 绑定领队账号, 短时、单次;
+# 签发新口令时作废该账号之前没用过的旧口令 (重试每次换新口令,
+# 旧安装单里的口令随之失效, 以最新一条安装单为准)。
+# 领队状态存在 leader.json 的 config_* 字段里 (与 admin.py 共用同一文件):
+#   unconfigured       未配置 (存量领队部署后默认此态, 不自动发单)
+#   install_dispatched 安装单已派 (派送中/已送达, 等领队兑换+确认)
+#   configured         已配置 (领队调 /leader/confirm 确认完成)
+#   failed             失败 (派送多次失败/包缺失/领队回报失败)
+# 领队配置包从代码目录下 leader/ 子目录读取并打包 (部署时随代码上 NAS,
+# 容器内 /work/leader); PMO_LEADER_PACKAGE_DIR 可改路径。包目录约定:
+#   leader/VERSION        可选, 一行版本号 (没有则用包 SHA 前 12 位)
+#   leader/<任意文件>      递归打包, 相对路径进 zip; 跳过 __pycache__、
+#                         .git、*.pyc、.DS_Store 与符号链接
+# 包缺失/为空时 bootstrap 与派单都明确报错, 绝不发空包、绝不核销口令。
+LEADER_FILE = os.environ.get("PMO_LEADER_FILE", "/svcdata/leader.json")
+LEADER_TOKENS_FILE = os.environ.get(
+    "PMO_LEADER_TOKENS_FILE", "/svcdata/leader-tokens.json")
+LEADER_TOKEN_TTL_S = 1800  # 30 分钟 (领队要下包+装+确认, 比技师口令宽一点)
+LEADER_TOKEN_SCOPE = "leader-bootstrap"
+LEADER_PACKAGE_DIR = os.environ.get(
+    "PMO_LEADER_PACKAGE_DIR",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "leader"))
+LEADER_PACKAGE_FILENAME = "musehub-leader-package.zip"
+LEADER_PACKAGE_MAX_BYTES = 50 * 1024 * 1024   # 包总大小上限, 超了报错不发
+LEADER_PACKAGE_INLINE_MAX = 4 * 1024 * 1024   # 小于此值 bootstrap 内联 base64
+LEADER_CONFIG_STATUSES = ("unconfigured", "install_dispatched",
+                          "configured", "failed")
+LEADER_CONFIG_STATUS_LABELS = {"unconfigured": "未配置",
+                               "install_dispatched": "安装单已派",
+                               "configured": "已配置",
+                               "failed": "失败"}
+_leader_tokens_lock = threading.Lock()
+_leader_record_lock = threading.Lock()
+
+
+def _leader_public_url():
+    """musehub 对外地址 (领队调接口用): direct 公网地址
+    public_url。没配返回空串 (安装单里会有占位提醒, 不猜地址)。"""
+    return effective_access()["url"]
+
+
+def load_leader_record():
+    """读 leader.json 全记录 (含 config_* 状态字段); 没文件/坏了返回 {}。
+    存量领队没有 config_status 字段时由调用方按 unconfigured 处理,
+    部署上线不会因此自动给存量领队发单 (没有任何启动时触发)。"""
+    try:
+        with open(LEADER_FILE, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _save_leader_record(d):
+    tmp = LEADER_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(d, f, ensure_ascii=False)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, LEADER_FILE)
+    return d
+
+
+def get_leader_config_state(record=None):
+    """领队配置状态视图: {config_status, config_status_label, config_detail,
+    package_version, config_updated_at, confirmed_at}。未知/缺失一律未配置。"""
+    d = load_leader_record() if record is None else record
+    status = d.get("config_status")
+    if status not in LEADER_CONFIG_STATUSES:
+        status = "unconfigured"
+    return {"config_status": status,
+            "config_status_label": LEADER_CONFIG_STATUS_LABELS[status],
+            "config_detail": d.get("config_detail") or "",
+            "package_version": d.get("package_version") or "",
+            "config_updated_at": d.get("config_updated_at"),
+            "confirmed_at": d.get("confirmed_at")}
+
+
+def set_leader_config_state(status, detail="", package_version=None,
+                            account_id=None):
+    """更新领队配置状态 (只改 config_* 字段, 不动 account_id/label)。
+    account_id 给了且与现任领队不一致时不写 (换领队后旧派单线程的
+    结果不能污染新领队状态), 返回 None; 写成功返回状态视图。"""
+    if status not in LEADER_CONFIG_STATUSES:
+        raise ValueError(f"bad leader config status: {status}")
+    with _leader_record_lock:
+        d = load_leader_record()
+        if account_id is not None and d.get("account_id") != account_id:
+            return None
+        d["config_status"] = status
+        d["config_detail"] = str(detail or "")[:500]
+        d["config_updated_at"] = time.time()
+        if package_version is not None:
+            d["package_version"] = str(package_version)[:100]
+        if status == "configured":
+            d["confirmed_at"] = time.time()
+        elif status in ("unconfigured", "install_dispatched"):
+            d.pop("confirmed_at", None)
+            if status == "unconfigured":
+                d.pop("package_version", None)
+        _save_leader_record(d)
+        return get_leader_config_state(d)
+
+
+def _hash_leader_token(token):
+    return hashlib.sha256(token.strip().encode("utf-8")).hexdigest()
+
+
+def _load_leader_tokens():
+    """读领队口令表: {sha256_hex: {scope, account_id, label, created_at,
+    expires_at, used}}。只存哈希, 明文只在签发时返回一次。"""
+    try:
+        with open(LEADER_TOKENS_FILE, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            return data
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
+
+
+def _save_leader_tokens(tokens):
+    tmp = LEADER_TOKENS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(tokens, f, ensure_ascii=False)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, LEADER_TOKENS_FILE)
+
+
+def _issue_leader_token(account_id, label, ttl_s=LEADER_TOKEN_TTL_S):
+    """签发领队 bootstrap 一次性口令, 返回明文 (只返回一次)。
+    作废该账号之前没用过的旧口令 + 清掉过期/已用的, 表不无限长大。"""
+    token = secrets.token_urlsafe(32)
+    now = time.time()
+    with _leader_tokens_lock:
+        tokens = {h: r for h, r in _load_leader_tokens().items()
+                  if not r.get("used") and r.get("expires_at", 0) > now
+                  and r.get("account_id") != account_id}
+        tokens[_hash_leader_token(token)] = {
+            "scope": LEADER_TOKEN_SCOPE, "account_id": account_id,
+            "label": label, "created_at": now,
+            "expires_at": now + ttl_s, "used": False}
+        _save_leader_tokens(tokens)
+    return token
+
+
+def _peek_leader_token(token):
+    """只校验不核销: 存在、作用域对、未用、未过期才返回记录。
+    bootstrap 先用它校验 + 打包, 包缺失等错误时口令不被吃掉,
+    修好后同一口令还能再兑换 (有效期内)。"""
+    if not isinstance(token, str) or not token.strip():
+        return None
+    with _leader_tokens_lock:
+        rec = _load_leader_tokens().get(_hash_leader_token(token))
+        if not rec or rec.get("scope") != LEADER_TOKEN_SCOPE:
+            return None
+        if rec.get("used") or rec.get("expires_at", 0) <= time.time():
+            return None
+        return dict(rec)
+
+
+def _consume_leader_token(token):
+    """核销领队口令 (单次): 与 _peek 同校验, 通过才标已用并返回记录。
+    并发兑换同一口令只有一个能成功。口令本身不记日志。"""
+    if not isinstance(token, str) or not token.strip():
+        return None
+    with _leader_tokens_lock:
+        tokens = _load_leader_tokens()
+        rec = tokens.get(_hash_leader_token(token))
+        if not rec or rec.get("scope") != LEADER_TOKEN_SCOPE:
             return None
         now = time.time()
         if rec.get("used") or rec.get("expires_at", 0) <= now:
             return None
         rec["used"] = True
         rec["used_at"] = now
-        _save_onboard_tokens(tokens)
-        return rec
+        _save_leader_tokens(tokens)
+        return dict(rec)
+
+
+class LeaderPackageError(RuntimeError):
+    """领队配置包缺失/为空/过大。detail 给后台与 bootstrap 明说。"""
+
+
+def _leader_package_files():
+    """列配置包文件 [(绝对路径, zip 内相对路径)], 已排序。
+    跳过 __pycache__/.git/*.pyc/.DS_Store/符号链接; 目录不存在返回 []。"""
+    root = LEADER_PACKAGE_DIR
+    if not os.path.isdir(root):
+        return []
+    out = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(
+            d for d in dirnames if d not in ("__pycache__", ".git"))
+        for name in sorted(filenames):
+            if name.endswith(".pyc") or name == ".DS_Store":
+                continue
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full) or not os.path.isfile(full):
+                continue
+            out.append((full, os.path.relpath(full, root)))
+    return sorted(out, key=lambda x: x[1])
+
+
+def leader_package_info():
+    """配置包概况 {available, version, files, total_bytes, detail}。
+    不打包, 供派单前预检与后台展示; 缺失时 available=False 并说明。"""
+    files = _leader_package_files()
+    if not files:
+        return {"available": False, "version": "", "files": 0,
+                "total_bytes": 0,
+                "detail": "领队配置包缺失或为空 (代码目录 leader/ 下没有文件), "
+                          "请先随代码部署配置包再重派"}
+    total = sum(os.path.getsize(p) for p, _ in files)
+    version = ""
+    for full, rel in files:
+        if rel == "VERSION":
+            try:
+                with open(full, encoding="utf-8") as f:
+                    lines = f.read().strip().splitlines()
+                version = lines[0][:100] if lines else ""
+            except Exception:  # noqa: BLE001
+                version = ""
+            break
+    if total > LEADER_PACKAGE_MAX_BYTES:
+        return {"available": False, "version": version,
+                "files": len(files), "total_bytes": total,
+                "detail": f"领队配置包过大 ({total} 字节, 上限 "
+                          f"{LEADER_PACKAGE_MAX_BYTES}), 不下发"}
+    return {"available": True, "version": version, "files": len(files),
+            "total_bytes": total, "detail": ""}
+
+
+def build_leader_package():
+    """把 leader/ 打成确定性 zip (排序 + 固定时间戳, 同内容同 SHA)。
+    返回 {filename, version, sha256, size, data(bytes)}。
+    缺失/为空/过大抛 LeaderPackageError, 绝不返回空包。"""
+    info = leader_package_info()
+    if not info["available"]:
+        raise LeaderPackageError(info["detail"])
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for full, rel in _leader_package_files():
+            zi = zipfile.ZipInfo(rel.replace(os.sep, "/"),
+                                 date_time=(1980, 1, 1, 0, 0, 0))
+            zi.external_attr = 0o644 << 16
+            with open(full, "rb") as f:
+                zf.writestr(zi, f.read())
+    data = buf.getvalue()
+    sha = hashlib.sha256(data).hexdigest()
+    return {"filename": LEADER_PACKAGE_FILENAME,
+            "version": info["version"] or sha[:12],
+            "sha256": sha, "size": len(data), "data": data}
+
+
+def leader_roster():
+    """脱敏技师名册: 只给 ID + 名字, 不含代理/账号/key 等任何凭据。
+    id 是 /send、/wake 用的 worker 标识; name 与 label 同值 (包约定 name,
+    后台口径 label, 两个都给免得领队侧再猜)。"""
+    return [{"id": wid, "name": cfg.get("label") or wid,
+             "label": cfg.get("label") or wid}
+            for wid, cfg in get_workers().items()]
+
+
+def _resolve_worker_label(worker):
+    """领队取文件时 worker 可传技师 id 或名字, 统一解析成 label; 无效 None。"""
+    workers = get_workers()
+    if worker in workers:
+        return workers[worker].get("label") or worker
+    for cfg in workers.values():
+        if cfg.get("label") == worker:
+            return worker
+    return None
+
+
+def resolve_leader_delivery_path(rel_path):
+    """把领队取文件的相对路径解析到交付目录内的真实文件。
+    rel_path 形如 <技师label>/<文件名> (可带子目录)。防路径穿越:
+    拒绝绝对路径/.. /反斜杠/NUL/.chunks 段, 真实路径必须落在
+    DELIVERIES_DIR/<已注册label>/ 内 (符号链接逃逸同样拒绝)。
+    不合法或不存在返回 None。"""
+    if not isinstance(rel_path, str):
+        return None
+    rel = rel_path.strip()
+    if (not rel or rel.startswith("/") or "\\" in rel or "\x00" in rel):
+        return None
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if len(parts) < 2 or any(p == ".." for p in parts):
+        return None
+    if ".chunks" in parts:
+        return None
+    label = parts[0]
+    if label not in {c["label"] for c in get_workers().values()}:
+        return None
+    base = os.path.realpath(os.path.join(DELIVERIES_DIR, label))
+    target = os.path.realpath(os.path.join(base, *parts[1:]))
+    if os.path.commonpath([base, target]) != base or target == base:
+        return None
+    if not os.path.isfile(target):
+        return None
+    return target
+
 
 # --- /replies (盯工人对话, 事件驱动, 见 RepliesWatcher) ---
-# 一个独立浏览器 (CDP 19215, profile /svcdata/profiles-watch), 三个
-# 隔离上下文各开一个工人对话, 每页挂一个 MutationObserver。
+# 已于 2026-12-08 撤掉 (WATCHER_ENABLED=False)：/send 不挂页，回单只走
+# POST /report。ReplyWatcher 类保留作归档，不再实例化引擎、不启动。
+# 下面常量仅供归档代码引用，不再生效。
 WATCHER_CDP_PORT = int(os.environ.get("PMO_WATCHER_CDP_PORT", "19215"))
 WATCHER_PROFILE_ROOT = os.environ.get(
     "PMO_WATCHER_PROFILE_ROOT", "/svcdata/profiles-watch")
@@ -634,44 +1185,11 @@ REPORTS_STATE_FILE = os.environ.get("PMO_REPORTS_STATE_FILE",
                                     "/svcdata/reports-state.json")
 REPORTS_QUEUE_MAX = 200      # 未取走的回单队列上限 (超了丢最旧的)
 REPORTS_SEEN_MAX = 300       # 已见 id 保留数 (去重用)
-REPORTS_MAX_CODE = 200       # 暗号长度上限
+REPORTS_MAX_CODE = 200       # 回单 code 参考值长度上限
 REPORTS_MAX_RESULT = 4000    # result 文本上限
 
 if not API_KEY:
     raise SystemExit("PMO_SEND_KEY is not set; refusing to run without an API key")
-
-JS_CHAT_STATE = r"""
-(() => {
-  const bodyText = document.body ? document.body.innerText : '';
-  const ta = document.querySelector('textarea');
-  let header = '';
-  const h = document.querySelector('main h1, main [class*="title" i]');
-  if (h) header = (h.innerText || '').trim().slice(0, 120);
-  return JSON.stringify({
-    url: location.href,
-    title: document.title,
-    header: header,
-    body_len: bodyText.length,
-    has_user_msg: bodyText.includes('User message'),
-    has_asst_msg: bodyText.includes('Assistant message'),
-    textarea_empty: ta ? !(ta.value || '').trim() : null,
-    tail: bodyText.slice(-600),
-  });
-})()
-"""
-
-JS_CLICK_MAIN_CHAT = r"""
-(() => {
-  const els = Array.from(document.querySelectorAll('a, button, [role="button"], div'));
-  const el = els.find(e => (e.innerText || '').trim() === 'Main chat'
-    && e.getClientRects().length > 0
-    && !e.closest('main'));
-  if (!el) return 'not-found';
-  el.click();
-  return 'clicked';
-})()
-"""
-
 
 JS_ATTACH_OBSERVER = r"""
 (() => {
@@ -788,12 +1306,13 @@ JS_CATCH_UP = r"""
 """
 
 
-# --- musehub 本地账号 (管理后台导入的账号) ---
-# muse2api 的 accounts.json 是只读挂载 (/nasdata:ro), 后台导入的账号写
-# 不进去, 所以后台导入的账号存在 /svcdata/accounts.json (NAS 数据卷,
-# 0600)。会话查找两边都查: muse2api 的优先 (它会续期), 本地的补位。
-LOCAL_ACCOUNTS_FILE = os.environ.get("PMO_LOCAL_ACCOUNTS_FILE",
-                                     "/svcdata/accounts.json")
+# --- 账号登记 (管理后台导入的账号) ---
+# 账号只登记在 /svcdata/accounts.json（NAS 数据卷，0600），记录只有
+# {id, label, enabled, profile}，不含 cookie。cookie 只活在 Chromium
+# profile 里（PROFILES_ROOT/<profile>/），由浏览器自己持久化；
+# 发送前从 live context 里读出来续签，不再有任何账号文件可读。
+# 旧的 muse2api accounts.json（/nasdata）已不用。
+LOCAL_ACCOUNTS_FILE = ACCOUNTS_FILE
 
 
 def _load_accounts_file(path):
@@ -807,7 +1326,7 @@ def _load_accounts_file(path):
 
 
 def _save_local_accounts(accs):
-    """写本地账号文件 (原子写 + 600 权限)。只含后台导入的账号。"""
+    """写账号登记文件 (原子写 + 600 权限)。只含 id/label/enabled/profile。"""
     tmp = LOCAL_ACCOUNTS_FILE + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(accs, f, ensure_ascii=False)
@@ -815,20 +1334,18 @@ def _save_local_accounts(accs):
     os.replace(tmp, LOCAL_ACCOUNTS_FILE)
 
 
+def profile_dir_for_account(acc):
+    """账号的 Chromium profile 目录。profile 名优先用记录里的 profile，
+    没有则用账号 id（老记录兼容：没有 profile 字段时以 id 为目录名）。"""
+    name = (acc or {}).get("profile") or (acc or {}).get("id") or ""
+    return os.path.join(PROFILES_ROOT, name) if name else ""
+
+
 def list_all_accounts():
-    """全部账号 (不含 cookie): muse2api 的 + 后台导入的。
-    每项 {id, label, source: muse2api|musehub, enabled}。
-    label 冲突时 muse2api 的优先。"""
+    """全部账号 (不含 cookie)。
+    每项 {id, label, source: musehub, enabled}。"""
     out = []
     seen_labels = set()
-    for a in _load_accounts_file(SESSION_FILE):
-        label = a.get("label")
-        if not label or label in seen_labels:
-            continue
-        seen_labels.add(label)
-        out.append({"id": a.get("id") or "", "label": label,
-                    "source": "muse2api",
-                    "enabled": bool(a.get("enabled", True))})
     for a in _load_accounts_file(LOCAL_ACCOUNTS_FILE):
         label = a.get("label")
         if not label or label in seen_labels:
@@ -841,10 +1358,8 @@ def list_all_accounts():
 
 
 def load_session(label):
-    """只读读取 accounts.json, 返回指定 label 的账号记录 (cookie 仅在内存里用)。
-    先查 muse2api 的 (会续期), 再查后台导入的本地文件。"""
-    for accs in (_load_accounts_file(SESSION_FILE),
-                 _load_accounts_file(LOCAL_ACCOUNTS_FILE)):
+    """按 label 找账号记录（不含 cookie）。"""
+    for accs in (_load_accounts_file(LOCAL_ACCOUNTS_FILE),):
         hit = next((a for a in accs if a.get("label") == label), None)
         if hit is not None:
             return hit
@@ -852,11 +1367,10 @@ def load_session(label):
 
 
 def load_session_by_id(account_id):
-    """按账号 ID 找会话记录 (两边文件都查, muse2api 的优先)。"""
+    """按账号 ID 找账号记录（不含 cookie）。"""
     if not account_id:
         return None
-    for accs in (_load_accounts_file(SESSION_FILE),
-                 _load_accounts_file(LOCAL_ACCOUNTS_FILE)):
+    for accs in (_load_accounts_file(LOCAL_ACCOUNTS_FILE),):
         hit = next((a for a in accs if a.get("id") == account_id), None)
         if hit is not None:
             return hit
@@ -864,9 +1378,9 @@ def load_session_by_id(account_id):
 
 
 def load_session_for_worker(wid, cfg):
-    """取某技师的会话记录: 优先按 workers.json 里的 account_id 找
+    """取某技师的账号记录: 优先按 workers.json 里的 account_id 找
     (技师改名不影响派单, 账号改名也不影响); 没有 account_id 的旧配置
-    回退到按 label 找 (兼容)。"""
+    回退到按 label 找 (兼容)。记录里没有 cookie，只有 profile。"""
     cfg = cfg or {}
     acc = load_session_by_id(cfg.get("account_id"))
     if acc is not None:
@@ -876,51 +1390,51 @@ def load_session_for_worker(wid, cfg):
 
 def list_session_presence():
     """只返回各工人会话是否存在 (不含任何 cookie 数据)。
-    有 account_id 的按 ID 查, 没有的按 label 查 (兼容旧配置)。"""
+    存在 = 该技师的 Chromium profile 目录存在且非空。"""
     try:
-        with open(SESSION_FILE, encoding="utf-8") as f:
-            accs = json.load(f)
-        labels = {a.get("label") for a in accs if isinstance(a, dict)}
-        enabled = {a.get("label") for a in accs
-                   if isinstance(a, dict) and a.get("enabled", True)}
-        ids = {a.get("id") for a in accs if isinstance(a, dict)}
-        enabled_ids = {a.get("id") for a in accs
-                       if isinstance(a, dict) and a.get("enabled", True)}
+        accs = _load_accounts_file(LOCAL_ACCOUNTS_FILE)
+        by_id = {a.get("id"): a for a in accs if a.get("id")}
+        by_label = {a.get("label"): a for a in accs if a.get("label")}
     except Exception as e:  # noqa: BLE001
         return {"error": f"accounts.json unreadable: {type(e).__name__}"}
-    for a in _load_accounts_file(LOCAL_ACCOUNTS_FILE):
-        if a.get("label"):
-            labels.add(a.get("label"))
-            if a.get("enabled", True):
-                enabled.add(a.get("label"))
-        if a.get("id"):
-            ids.add(a.get("id"))
-            if a.get("enabled", True):
-                enabled_ids.add(a.get("id"))
     out = {}
     for w, cfg in get_workers().items():
-        aid = cfg.get("account_id")
-        if aid:
-            out[w] = {"label": cfg["label"], "present": aid in ids,
-                      "enabled": aid in enabled_ids}
-        else:
-            out[w] = {"label": cfg["label"],
-                      "present": cfg["label"] in labels,
-                      "enabled": cfg["label"] in enabled}
+        acc = by_id.get(cfg.get("account_id")) or by_label.get(cfg.get("label"))
+        present = False
+        enabled = bool(acc.get("enabled", True)) if acc else False
+        if acc:
+            d = profile_dir_for_account(acc)
+            try:
+                present = bool(d) and os.path.isdir(d) and bool(os.listdir(d))
+            except Exception:  # noqa: BLE001
+                present = False
+        out[w] = {"label": cfg["label"], "present": present,
+                  "enabled": enabled}
     return out
 
 
+def _chromium_available() -> bool:
+    """Playwright 的 Chromium 是否可用（只解析路径，不起浏览器）。"""
+    try:
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as pw:
+            return os.path.isfile(pw.chromium.executable_path)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 class BrowserManager:
-    """常驻 Chromium + MuseEngine。所有引擎操作共用一把锁, 串行执行。"""
+    """Playwright 发送器：每次派单起一个带 profile 的 Chromium，用完即关。
+    没有常驻浏览器（没有 CDP 端口、没有 watchdog）；所有引擎操作共用
+    一把锁，串行执行。browser_restarts 在这里计浏览器启动次数。"""
 
     def __init__(self):
-        self.cfg = Config()
-        self.eng = MuseEngine(self.cfg)
+        self.sender = PlaywrightSender(login_wait=LOGIN_WAIT)
         self.lock = threading.Lock()
         self.state_lock = threading.Lock()
         self.started_at = time.time()
-        self.browser_up = False
-        self.browser_started_at = None
+        self.browser_up = _chromium_available()
+        self.browser_started_at = self.started_at if self.browser_up else None
         self.browser_restarts = 0
         self.last_error = None
         _stats = _load_send_stats()
@@ -928,7 +1442,7 @@ class BrowserManager:
         self.sends_ok = int(_stats.get("ok", 0) or 0)
         self.last_send_at = _stats.get("last_at")
         self.last_send_worker = _stats.get("last_worker")
-        self._stop_watchdog = threading.Event()
+        self._last_wake = {}  # worker -> 上次唤醒成功时间戳 (自动唤醒护栏)
 
     # ---------- 状态 ----------
     def _set(self, **kw):
@@ -941,7 +1455,7 @@ class BrowserManager:
             return {
                 "browser_up": self.browser_up,
                 "browser_started_at": self.browser_started_at,
-                "browser_restarts": self.browser_restarts,
+                "browser_restarts": self.sender.launches,
                 "last_error": self.last_error,
                 "sends_total": self.sends_total,
                 "sends_ok": self.sends_ok,
@@ -960,167 +1474,72 @@ class BrowserManager:
         except Exception as e:  # noqa: BLE001
             log.warning("send stats persist failed: %s", e)
 
-    # ---------- 浏览器生命周期 ----------
+    # ---------- 浏览器（无常驻） ----------
     def cdp_ok(self):
-        try:
-            url = f"http://127.0.0.1:{self.cfg.cdp_port}/json/version"
-            with urllib.request.urlopen(url, timeout=3) as r:
-                return r.status == 200
-        except Exception:  # noqa: BLE001
-            return False
+        """兼容旧名：已没有 CDP 端口，这里表示“引擎可用”
+        （Chromium 在 + 上次启动没报致命错）。"""
+        return bool(self.browser_up)
 
-    def start_browser(self):
-        """起 (或重起) Chromium。调用方须持有 self.lock。"""
-        try:
-            self.eng.stop()
-        except Exception:  # noqa: BLE001
-            pass
-        self.eng.start()
-        self._set(browser_up=True, browser_started_at=time.time(),
-                  browser_restarts=self.browser_restarts + 1, last_error=None)
-        log.info("chromium (re)started, cdp_port=%s", self.cfg.cdp_port)
-
-    def ensure_browser(self):
-        """确认浏览器活着; 死了就重起。调用方须持有 self.lock。"""
-        if self.browser_up and self.cdp_ok():
-            return
-        log.warning("browser not responding (up=%s); restarting ...",
-                    self.browser_up)
-        self._set(browser_up=False)
-        self.start_browser()
-
-    def watchdog(self):
-        while not self._stop_watchdog.wait(WATCHDOG_INTERVAL):
-            try:
-                alive = self.cdp_ok()
-                if not alive and self.browser_up:
-                    log.warning("watchdog: browser CDP unreachable; restarting")
-                    with self.lock:
-                        self._set(browser_up=False)
-                        try:
-                            self.start_browser()
-                        except Exception as e:  # noqa: BLE001
-                            self._set(last_error=f"watchdog restart failed: {e}"[:300])
-                            log.error("watchdog restart failed: %s", e)
-                elif alive and not self.browser_up:
-                    self._set(browser_up=True)
-            except Exception as e:  # noqa: BLE001
-                log.error("watchdog error: %s", e)
+    def browser_ok(self):
+        return bool(self.browser_up)
 
     def start_background(self):
-        t = threading.Thread(target=self._boot_browser, daemon=True,
-                             name="browser-boot")
-        t.start()
-        w = threading.Thread(target=self.watchdog, daemon=True,
-                             name="browser-watchdog")
-        w.start()
-
-    def _boot_browser(self):
-        with self.lock:
-            try:
-                self.start_browser()
-            except Exception as e:  # noqa: BLE001
-                self._set(browser_up=False, last_error=f"boot failed: {e}"[:300])
-                log.error("initial browser start failed: %s", e)
+        """无常驻浏览器，不用后台启动。保留方法供 startup 钩子调用。"""
+        if not self.browser_up:
+            log.warning("playwright chromium not available at startup")
+        else:
+            log.info("playwright engine ready (no resident browser)")
 
     def stop(self):
-        self._stop_watchdog.set()
-        with self.lock:
-            try:
-                self.eng.stop()
-            except Exception:  # noqa: BLE001
-                pass
-            self._set(browser_up=False)
+        """无常驻浏览器，不用停。保留方法供 shutdown 钩子调用。"""
+        pass
 
     # ---------- 发送 ----------
-    def _chat_state(self, page):
-        return json.loads(page.js(JS_CHAT_STATE))
-
-    def _ensure_main_chat(self, page):
-        """回首页并确认落在与号主的主对话里; 否则点 Main chat 重试一次。"""
-        page.send("Page.navigate", {"url": "https://muse.ai/"})
-        time.sleep(6)
-        st = self._chat_state(page)
-        if st["body_len"] >= 800 and (st["has_user_msg"] or st["has_asst_msg"]):
-            return st
-        log.info("home looks empty (body_len=%s); clicking Main chat",
-                 st["body_len"])
-        page.js(JS_CLICK_MAIN_CHAT)
-        time.sleep(5)
-        st = self._chat_state(page)
-        if st["body_len"] < 800:
-            raise MuseGenerationError(
-                f"not in main chat (body_len={st['body_len']})")
-        return st
-
-    def _send_once(self, worker, label, message):
-        """单次发送尝试 (不含浏览器级重试)。调用方须持有 self.lock。"""
-        acc = load_session_for_worker(worker, get_workers().get(worker))
+    def _send_once_account(self, acc, label, message, proxy=None,
+                           target="worker"):
+        """单次发送尝试 (不含浏览器级重试)。调用方须持有 self.lock。
+        用目标账号自己的 profile 起 Chromium, 进其主对话打字发送,
+        用完即关。技师与领队共用这一条路, 区别只在账号与代理。"""
         if not acc:
             raise MuseAuthError(f"account not found label={label}")
-        cookies = acc.get("cookies") or {}
-        expires = acc.get("cookies_exp") or {}
-        # 按技师走代理: 引擎在 ensure_page 里按 account_id 调
-        # proxy_resolver 取代理 (无代理返回 None = 直连); 发送串行
-        # (同一把锁), 按本次派单设 resolver 是安全的。代理失败时
-        # 引擎报 MuseProxyError, 不回退直连。
-        proxy = get_workers().get(worker, {}).get("proxy")
-        account_id = acc.get("id")
-        self.eng.proxy_resolver = (
-            lambda aid, _proxy=proxy, _aid=account_id:
-            _proxy if aid == _aid else None)
-        log.info("send worker=%s label=%s cookie_count=%d msg_len=%d proxy=%s",
-                 worker, label, len(cookies), len(message),
+        profile_dir = profile_dir_for_account(acc)
+        if not profile_dir:
+            raise MuseAuthError(f"account {label} has no profile")
+        # 按目标走代理（无代理 = 直连）；代理失败时引擎报
+        # MuseProxyError，不回退直连。
+        log.info("send target=%s label=%s profile=%s msg_len=%d proxy=%s",
+                 target, label, profile_dir, len(message),
                  (proxy or {}).get("server") if proxy else "direct")
-        self.ensure_browser()
-        page = self.eng.ensure_page(cookies, expires,
-                                    account_id=acc.get("id"))
-        self._ensure_main_chat(page)
-        res = self.eng._send(message)
-        time.sleep(8)
-        st = self._chat_state(page)
-        probe = message[:60]
-        tail_all = page.js(
-            "document.body ? document.body.innerText.slice(-3000) : ''")
-        appeared = probe in (st["tail"] or "") or probe in tail_all
-        log.info("send result=%s textarea_empty=%s msg_appeared=%s",
-                 res, st["textarea_empty"], appeared)
-        if res in ("clicked", "enter-sent") and st["textarea_empty"]:
-            # 发完就关页面: 发送器平时不需要留对话页, 留着每页 ~15% CPU
-            # 一直烧, 且切号时旧页可能关不干净而越积越多。发完即关,
-            # 下次发送 ensure_page 会重新开 (发送不频繁, 重开可接受)。
-            try:
-                self.eng.close_current_page()
-            except Exception:  # noqa: BLE001
-                pass
-            if appeared:
-                return {"ok": True, "verified": True,
-                        "detail": "sent and verified in conversation tail"}
-            return {"ok": True, "verified": False,
-                    "detail": "sent (textarea empty) but text not seen in tail"}
-        raise MuseGenerationError(
-            f"send failed res={res} textarea_empty={st['textarea_empty']}")
+        try:
+            return self.sender.send_message(
+                profile_dir, proxy, message, account_id=acc.get("id"))
+        except Exception:
+            self._set(browser_up=_chromium_available())
+            raise
 
-    def send(self, worker, message):
-        """串行发送一次, 浏览器级失败时重起浏览器再试一次。"""
-        cfg = get_workers().get(worker)
-        if not cfg:
-            return {"ok": False, "verified": False, "error": "unknown_worker",
-                    "detail": f"worker {worker} not in workers config"}
-        label = cfg["label"]
-        t0 = time.time()
+    def _send_once(self, worker, label, message):
+        """单次发送尝试 (技师)。调用方须持有 self.lock。"""
+        acc = load_session_for_worker(worker, get_workers().get(worker))
+        proxy = get_workers().get(worker, {}).get("proxy")
+        return self._send_once_account(acc, label, message, proxy,
+                                       target=f"worker:{worker}")
+
+    def _send_with_retry(self, once_fn, on_acquired=None):
+        """持锁串行发送 + 浏览器级失败再试一次 (每次新起浏览器)。
+        返回引擎结果或 {ok: False, error, detail}; 不做任何计数,
+        计数由调用方决定 (技师派单计, 领队安装单不计);
+        on_acquired 在拿到锁后调用 (派单计数放这里, busy 不计数)。"""
         acquired = self.lock.acquire(timeout=SEND_LOCK_TIMEOUT)
         if not acquired:
             return {"ok": False, "verified": False, "error": "busy",
                     "detail": "another send in progress (lock timeout)"}
         try:
-            with self.state_lock:
-                self.sends_total += 1
-            self._persist_send_stats()
+            if on_acquired is not None:
+                on_acquired()
             try:
-                out = self._send_once(worker, label, message)
+                return once_fn()
             except MuseProxyError as e:
-                # 代理本身坏了 (节点挂了/认证失败): 重起浏览器再试也没用,
+                # 代理本身坏了 (节点挂了/认证失败): 再试也没用,
                 # 直接失败, 不重试、不回退直连 (回退会让账号 IP 乱跳)。
                 err = f"MuseProxyError: {e}"[:300]
                 self._set(last_error=err)
@@ -1128,24 +1547,19 @@ class BrowserManager:
                         "error": "proxy_failed", "detail": err}
             except (MuseAuthError, MuseGenerationError) as e:
                 err = f"{type(e).__name__}: {e}"[:300]
-                # 浏览器级问题 (非鉴权) 才值得重起再试一次。
+                # 鉴权问题（或进不了主对话）重试也没用，直接失败。
                 if isinstance(e, MuseAuthError) or "not in main chat" in str(e):
                     self._set(last_error=err)
                     return {"ok": False, "verified": False,
-                            "error": "session_expired" if isinstance(e, MuseAuthError)
+                            "error": "session_expired"
+                            if isinstance(e, MuseAuthError)
                             else "not_in_main_chat",
                             "detail": err}
-                log.warning("send failed (%s); restarting browser and retrying once",
-                            err)
+                # 浏览器级问题（非鉴权）才值得再试一次。
+                log.warning("send failed (%s); retrying once with a fresh "
+                            "browser", err)
                 try:
-                    self.start_browser()
-                except Exception as e2:  # noqa: BLE001
-                    self._set(browser_up=False, last_error=f"restart failed: {e2}"[:300])
-                    return {"ok": False, "verified": False,
-                            "error": "browser_restart_failed",
-                            "detail": f"restart failed: {e2}"[:300]}
-                try:
-                    out = self._send_once(worker, label, message)
+                    return once_fn()
                 except MuseAuthError as e2:
                     self._set(last_error=f"retry session expired: {e2}"[:300])
                     return {"ok": False, "verified": False,
@@ -1160,24 +1574,72 @@ class BrowserManager:
                     self._set(last_error=f"retry failed: {e2}"[:300])
                     return {"ok": False, "verified": False,
                             "error": "send_failed",
-                            "detail": f"retry failed: {type(e2).__name__}: {e2}"[:300]}
+                            "detail": f"retry failed: "
+                                      f"{type(e2).__name__}: {e2}"[:300]}
+        finally:
+            self.lock.release()
+
+    def send(self, worker, message):
+        """给技师串行发送一次 (派单计数 +1)。"""
+        cfg = get_workers().get(worker)
+        if not cfg:
+            return {"ok": False, "verified": False, "error": "unknown_worker",
+                    "detail": f"worker {worker} not in workers config"}
+        label = cfg["label"]
+        t0 = time.time()
+
+        def _count():
+            with self.state_lock:
+                self.sends_total += 1
+            self._persist_send_stats()
+
+        out = self._send_with_retry(
+            lambda: self._send_once(worker, label, message),
+            on_acquired=_count)
+        if out.get("ok"):
             with self.state_lock:
                 self.sends_ok += 1
                 self.last_send_at = time.time()
                 self.last_send_worker = worker
                 self.last_error = None
+                self.browser_up = True
             self._persist_send_stats()
             out["elapsed_s"] = round(time.time() - t0, 1)
-            return out
-        finally:
-            self.lock.release()
+        return out
+
+    def send_to_leader(self, account_id, label, message):
+        """给领队本人发一条 (领队安装单专用): 用已保存的领队 profile
+        进其主对话, 与技师发送共用串行锁; 不进技师列表、不登记在途、
+        不计派单计数。领队直连, 不走代理。"""
+        acc = load_session_by_id(account_id)
+        if not acc:
+            return {"ok": False, "verified": False,
+                    "error": "session_expired",
+                    "detail": "领队账号的会话找不到了 (可能已被删)"}
+        t0 = time.time()
+        out = self._send_with_retry(
+            lambda: self._send_once_account(
+                acc, label, message, None, target="leader"))
+        if out.get("ok"):
+            self._set(last_error=None, browser_up=True)
+            out["elapsed_s"] = round(time.time() - t0, 1)
+        return out
 
 
     # ---------- 账号登录测试 (管理后台「测试」按钮用) ----------
-    def test_account(self, cookies, expires, account_id, proxy):
-        """测一个账号的登录状态: 用它的 cookie 开一页、进主对话、
+    def test_account(self, profile_dir, account_id, proxy,
+                     seed_cookies=None, seed_expires=None,
+                     allow_empty=False, is_cancelled=None):
+        """测一个账号的登录状态: 用它的 profile 开一页、进主对话、
         确认能正常加载, 不发消息 (只读)。返回 {"ok", "error", "detail",
-        "ms"}。走 MANAGER 的锁, 与 /send 串行。"""
+        "ms"}。走 MANAGER 的锁, 与 /send 串行。
+        seed_cookies 只在导入账号时用一次（把粘贴的 cookie 灌进
+        profile）；平时 profile 里已有登录态，不用传。
+        allow_empty 只给登录收尾用：新账号主对话没有历史时，
+        已登进应用就算登录有效（见 pw_engine.test_login）；
+        派单和后台「测试」按钮不传，仍走严格的主对话检查。
+        is_cancelled 只给登录收尾用：用户点了取消时立刻中止验证，
+        返回 error="cancelled"；不传时行为不变。"""
         t0 = time.time()
         acquired = self.lock.acquire(timeout=120)
         if not acquired:
@@ -1185,22 +1647,66 @@ class BrowserManager:
                     "detail": "另一条发送正在进行, 请稍后再测",
                     "ms": round((time.time() - t0) * 1000)}
         try:
-            self.eng.proxy_resolver = (
-                lambda aid, _proxy=proxy, _aid=account_id:
-                _proxy if aid == _aid else None)
-            self.ensure_browser()
-            page = self.eng.ensure_page(cookies, expires or {},
-                                        account_id=account_id)
-            try:
-                self._ensure_main_chat(page)
-            finally:
-                try:
-                    self.eng.close_current_page()
-                except Exception:  # noqa: BLE001
-                    pass
-            return {"ok": True, "error": None,
-                    "detail": "登录状态有效, 主对话可正常打开",
+            out = self.sender.test_login(
+                profile_dir, proxy, account_id=account_id,
+                seed_cookies=seed_cookies, seed_expires=seed_expires,
+                allow_empty=allow_empty, is_cancelled=is_cancelled)
+            if out.get("ok"):
+                self._set(browser_up=True, last_error=None)
+            return out
+        finally:
+            self.lock.release()
+
+    # ---------- 自动唤醒 (只唤醒 VM，不发消息) ----------
+    def wake_account(self, worker):
+        """唤醒某技师的云端工作区 VM，不发可见消息、不开对话页、
+        不动账本、不计派单。用途：任务 pending 一段时间没回单时，
+        领队自动唤醒，让该技师 VM 上常驻的回单/上传脚本把积压的
+        回单和文件推上来（VM 闲置休眠时这些脚本是停的）。
+        走 MANAGER 的锁，与 /send 串行；同一技师 5 分钟内只唤
+        一次（服务端护栏；领队侧另有 30 分钟限流）。冻结名单
+        (PMO_FROZEN_WORKERS) 中的技师拒绝唤醒。
+        返回 {"ok", "wake_ok", "wake_requested", "status", "detail",
+        "ms"}；ok=False 时 error 字段说明原因。"""
+        t0 = time.time()
+        cfg = get_workers().get(worker)
+        if not cfg:
+            return {"ok": False, "error": "unknown_worker",
+                    "detail": f"worker {worker} not in workers config",
+                    "ms": 0}
+        if worker in _frozen_workers():
+            # 冻结名单中的技师不碰 (见 _frozen_workers)。
+            return {"ok": False, "error": "worker_frozen",
+                    "detail": f"worker {worker} is frozen",
+                    "ms": 0}
+        now = time.time()
+        last = self._last_wake.get(worker, 0)
+        if now - last < WAKE_MIN_INTERVAL_S:
+            return {"ok": False, "error": "rate_limited",
+                    "wake_ok": False, "wake_requested": False,
+                    "detail": ("last wake %.0f seconds ago, "
+                               "min interval %.0f" % (now - last,
+                                                      WAKE_MIN_INTERVAL_S)),
                     "ms": round((time.time() - t0) * 1000)}
+        acc = load_session_for_worker(worker, cfg)
+        if not acc:
+            return {"ok": False, "error": "session_expired",
+                    "detail": f"account not found label={cfg.get('label')}",
+                    "ms": round((time.time() - t0) * 1000)}
+        profile_dir = profile_dir_for_account(acc)
+        if not profile_dir:
+            return {"ok": False, "error": "session_expired",
+                    "detail": f"account {cfg.get('label')} has no profile",
+                    "ms": round((time.time() - t0) * 1000)}
+        proxy = cfg.get("proxy")
+        acquired = self.lock.acquire(timeout=120)
+        if not acquired:
+            return {"ok": False, "error": "busy",
+                    "detail": "另一条发送正在进行, 请稍后再唤醒",
+                    "ms": round((time.time() - t0) * 1000)}
+        try:
+            out = self.sender.wake_account(
+                profile_dir, proxy, account_id=acc.get("id"))
         except MuseAuthError as e:
             return {"ok": False, "error": "session_expired",
                     "detail": f"登录已失效: {e}"[:300],
@@ -1209,21 +1715,27 @@ class BrowserManager:
             return {"ok": False, "error": "proxy_failed",
                     "detail": f"代理失败: {e}"[:300],
                     "ms": round((time.time() - t0) * 1000)}
+        except MuseSessionUnavailable as e:
+            return {"ok": False, "error": "session_unavailable",
+                    "wake_ok": False, "wake_requested": False,
+                    "detail": f"工作区暂时不可解析: {e}"[:300],
+                    "ms": round((time.time() - t0) * 1000)}
         except MuseGenerationError as e:
-            msg = str(e)
-            if "not in main chat" in msg:
-                return {"ok": False, "error": "session_expired",
-                        "detail": "没能进入主对话, 登录可能已失效",
-                        "ms": round((time.time() - t0) * 1000)}
-            return {"ok": False, "error": "test_failed",
-                    "detail": f"测试失败: {msg}"[:300],
+            return {"ok": False, "error": "wake_failed",
+                    "detail": f"唤醒失败: {e}"[:300],
                     "ms": round((time.time() - t0) * 1000)}
         except Exception as e:  # noqa: BLE001
-            return {"ok": False, "error": "test_failed",
-                    "detail": f"测试失败: {type(e).__name__}: {e}"[:300],
+            return {"ok": False, "error": "wake_failed",
+                    "detail": f"唤醒失败: {type(e).__name__}: {e}"[:300],
                     "ms": round((time.time() - t0) * 1000)}
         finally:
             self.lock.release()
+        if out.get("ok"):
+            self._set(browser_up=True, last_error=None)
+        # 无论成败都记一次：护栏防的是反复起浏览器，不只防成功。
+        self._last_wake[worker] = time.time()
+        out["ms"] = round((time.time() - t0) * 1000)
+        return out
 
 
 MANAGER = BrowserManager()
@@ -1258,9 +1770,9 @@ class ReplyWatcher:
     """
 
     def __init__(self):
-        self.eng = MuseEngine(Config(
-            cdp_port=WATCHER_CDP_PORT, profile_root=WATCHER_PROFILE_ROOT,
-            home_dir="/svcdata", base_dir="/svcdata", login_wait=120))
+        # 观察器已撤 (2026-12-08, WATCHER_ENABLED=False)：不再建引擎。
+        # 类保留作归档；start() 被调到时直接报错，绝不静默建一个旧引擎。
+        self.eng = None
         self._stop = threading.Event()
         self._threads = []
         self._browser_lock = threading.Lock()
@@ -1719,22 +2231,15 @@ class ReplyWatcher:
 
     # ---------- 启停 ----------
     def start(self):
-        log.info("reply watcher starting (primed_from_file=%s)",
-                 self._primed_from_file)
-        for w in self.workers:
-            t = threading.Thread(target=self._worker_loop, args=(w,),
-                                 daemon=True, name=f"watch-{w}")
-            t.start()
-            self._threads.append(t)
+        # 观察器已撤 (2026-12-08)：没有引擎可启动，直接报错，
+        # 绝不静默建一个旧引擎。正常流程下 WATCHER_ENABLED=False，
+        # startup 钩子根本不会调到这里。
+        raise MuseGenerationError("reply watcher is disabled in this build")
 
     def stop(self):
         self._stop.set()
         for t in self._threads:
             t.join(timeout=10)
-        try:
-            self.eng.stop()
-        except Exception:  # noqa: BLE001
-            pass
         self.browser_up = False
         log.info("reply watcher stopped")
 
@@ -1747,6 +2252,9 @@ class ReportStore:
     与 ReplyWatcher 的队列同款语义: peek 只读不排空, drain 取走清空;
     id = sha256(worker label + code + result)[:16] 去重; 队列与已见 id
     持久化到 REPORTS_STATE_FILE, 重启不丢、不重发。
+    注意: code 现在只是通用参考值 (过渡期固定"回复"), 不再是匹配键,
+    去重键仍是 (worker, code, result)。小口子: 同一技师两条回单
+    文字完全相同时会并成一条 (实际回单基本都带任务内容, 撞上概率很低)。
     注意: _save_state() 自己拿锁, 调用方 (add/drain) 不要在持
     _lock 时调它, 否则 threading.Lock 不可重入会死锁。"""
 
@@ -1828,21 +2336,92 @@ REPORTS = ReportStore()
 # 近似账本的未结单数; 重派到别人名下时, 原技师的在途数要等他回单才清,
 # 超过 2 小时没动静的在途不计入 (视为已过期), 避免一直显示工作中。
 # 注意: 在途状态只在内存里, sender 重启后清零, 下次派单重建。
-_IN_FLIGHT = {}  # {worker_id: {"count": int, "last_sent_at": float}}
+# 在途任务按单记, 不按次数记: {worker_id: {key: sent_at}},
+# key 是任务暗号 (派单 /send 的 code 字段, 回单 /report 的 code),
+# 没暗号的老派单用一次性 token 占位。同一暗号重发不重复加;
+# 回单按暗号精确销掉那一单; 超时重派换技师时把在途从原技师名下
+# 挪过来; 每单一过期 (2 小时) 各自失效, 不会因为后来又派单就续命。
+# 2026-12-08 1-46 教训: 旧的纯计数 +1/-1, 一次对不上 (重试多加 /
+# 回单晚到 / 切换容器时两边各记一半) 就会留下一个永远减不掉的 1,
+# 而过期是按最后一次派单算的, 忙的技师身上的多余计数永不过期,
+# 一直显示"工作中", 只能靠重启清内存。
+_IN_FLIGHT = {}
 _IN_FLIGHT_LOCK = threading.Lock()
 _IN_FLIGHT_STALE_S = 2 * 3600
 
 
-def _mark_task_sent(worker_id):
+def _norm_code(code):
+    """暗号归一化: 派单 /send 传的是“山楂片 1208”, 回单 /report
+    里技师常驻脚本取的是“暗号：山楂片 1208” (带前缀), 两边必须
+    归一成同一个 key 才能精确销单, 否则永远走 FIFO, 多单时销错。
+    2026-12-08 1-48 教训: 回单 code 带“暗号：”前缀, 与派单的
+    key 对不上, 精确销单从未命中。"""
+    c = (code or "").strip()
+    for p in ("暗号：", "暗号:", "暗号"):
+        if c.startswith(p):
+            c = c[len(p):].strip()
+            break
+    return c
+
+
+def _prune_in_flight_locked(now):
+    """清掉超过 2 小时的在途项 (按每一单自己的派出时间算)。
+    调用方须已持有 _IN_FLIGHT_LOCK。"""
+    for wid in list(_IN_FLIGHT):
+        entries = _IN_FLIGHT[wid]
+        for key in [k for k, t in entries.items()
+                    if now - t > _IN_FLIGHT_STALE_S]:
+            del entries[key]
+        if not entries:
+            del _IN_FLIGHT[wid]
+
+
+def _mark_task_sent(worker_id, code=None):
+    """派单成功后登记在途。同一暗号重复派 (重试) 不重复加;
+    暗号换了技师 (超时重派) 时从原技师名下挪过来。
+    返回 True 表示新登记了一单, False 表示已记过。"""
+    has_code = bool(_norm_code(code))
+    key = _norm_code(code) if has_code else f"__noid_{secrets.token_hex(4)}"
+    now = time.time()
     with _IN_FLIGHT_LOCK:
-        e = _IN_FLIGHT.setdefault(worker_id, {"count": 0, "last_sent_at": 0})
-        e["count"] += 1
-        e["last_sent_at"] = time.time()
+        _prune_in_flight_locked(now)
+        if has_code:
+            for wid in list(_IN_FLIGHT):
+                if wid != worker_id and key in _IN_FLIGHT[wid]:
+                    del _IN_FLIGHT[wid][key]
+                    if not _IN_FLIGHT[wid]:
+                        del _IN_FLIGHT[wid]
+            if key in _IN_FLIGHT.get(worker_id, {}):
+                log.info("inflight dup worker=%s key=%s state=%s",
+                         worker_id, key, {w: sorted(e) for w, e in _IN_FLIGHT.items()})
+                return False
+        _IN_FLIGHT.setdefault(worker_id, {})[key] = now
+        log.info("inflight sent worker=%s key=%s state=%s",
+                 worker_id, key, {w: sorted(e) for w, e in _IN_FLIGHT.items()})
+        return True
 
 
-def _mark_task_reported(label):
-    """按回单的 worker 标签找技师, 在途 -1 (不低于 0)。
-    标签对不上任何技师时不做事。"""
+def _unmark_task_sent(worker_id, code=None):
+    """派单失败时撤掉刚登记的在途 (没发出去就不会有回单来销)。
+    2026-12-08 1-50 教训: 回单比派单的 _mark_task_sent 还早到
+    (技师 22 秒就回了, sender 还在等尾部校验), 回单来时在途
+    还是空的, 销了个寂寞, 随后 _mark_task_sent 才把单子记上,
+    变成没人能销掉的孤儿, 一直显示工作中。根治办法是派单前
+    就先登记在途, 发失败再撤掉, 而不是发成功后才登记。"""
+    key = _norm_code(code)
+    if not key:
+        return
+    with _IN_FLIGHT_LOCK:
+        entries = _IN_FLIGHT.get(worker_id)
+        if entries and key in entries:
+            del entries[key]
+            if not entries:
+                del _IN_FLIGHT[worker_id]
+
+
+def _mark_task_reported(label, code=None):
+    """回单到达后销在途: 有暗号就精确销那一单, 没暗号 (老派单)
+    就按先进先出销最早的一单。标签对不上任何技师时不做事。"""
     wid = None
     for k, cfg in get_workers().items():
         if cfg.get("label") == label:
@@ -1850,29 +2429,371 @@ def _mark_task_reported(label):
             break
     if wid is None:
         return
+    key = _norm_code(code)
     with _IN_FLIGHT_LOCK:
-        e = _IN_FLIGHT.get(wid)
-        if e and e["count"] > 0:
-            e["count"] -= 1
+        entries = _IN_FLIGHT.get(wid)
+        if not entries:
+            log.info("inflight reported label=%s code=%s normkey=%s wid=%s NOENTRIES state=%s",
+                     label, code, key, wid, {w: sorted(e) for w, e in _IN_FLIGHT.items()})
+            return
+        if key and key in entries:
+            del entries[key]
+            log.info("inflight reported label=%s code=%s normkey=%s wid=%s EXACT state=%s",
+                     label, code, key, wid, {w: sorted(e) for w, e in _IN_FLIGHT.items()})
+        else:
+            oldest = min(entries, key=entries.get)
+            del entries[oldest]
+            log.info("inflight reported label=%s code=%s normkey=%s wid=%s FIFO-removed=%s state=%s",
+                     label, code, key, wid, oldest, {w: sorted(e) for w, e in _IN_FLIGHT.items()})
+        if not entries:
+            del _IN_FLIGHT[wid]
 
 
 def get_in_flight():
     """当前各技师的在途任务数 {wid: count} (后台算状态用)。
-    只算最近 2 小时内派出的, 更早的视为已过期。"""
+    只算 2 小时内派出的单, 每单按自己的派出时间过期。"""
     now = time.time()
-    out = {}
     with _IN_FLIGHT_LOCK:
-        for wid, e in _IN_FLIGHT.items():
-            if e["count"] > 0 and now - e["last_sent_at"] <= _IN_FLIGHT_STALE_S:
-                out[wid] = e["count"]
-    return out
+        _prune_in_flight_locked(now)
+        return {wid: len(entries)
+                for wid, entries in _IN_FLIGHT.items() if entries}
 
 
 # ---- HTTP API (FastAPI; 与 muse2api 同镜像, fastapi/uvicorn 已装) ----
 from fastapi import FastAPI, Header, HTTPException, Request  # noqa: E402
-from fastapi.responses import JSONResponse  # noqa: E402
+from fastapi.responses import FileResponse, JSONResponse, Response  # noqa: E402
 
-app = FastAPI(title="pmo-owner-dispatch", version="2.3")
+# --- 硬化中间件: 限流 + body 上限 (两 app 都挂) / 公网守卫 (只挂
+# public_app)。纯 ASGI 实现, 不用 BaseHTTPMiddleware: 要看
+# raw_path 原始字节判绕过、要流式数 body (Content-Length 缺失
+# 也拦得住)、要看响应状态码记鉴权失败。
+# 限流参数放模块级 dict, 测试可调小: 值可为 (次数, 窗口秒)、
+# 单个次数 (窗口 60s) 或 {"limit": n, "window": s}。
+RATE_LIMITS = {
+    "onboard_ip": (20, 60),          # /onboard 按 IP
+    "leader_bootstrap_ip": (20, 60),  # /leader/bootstrap 按 IP
+    "send_key": (60, 60),            # /send 按 key 哈希
+    "auth_fail_ip_path": (60, 60),   # 401 按 IP+路径 (共享出口
+    # 防误封, 阈值不设太低; 超了后续请求 429 一段时间)
+}
+# body 上限 (字节): 超限 413。只列 API 口; 后台等内网口不设
+# (内网可信, 且后台有自己的入参校验)。
+BODY_LIMITS = {
+    "/report": 64 * 1024,
+    "/onboard": 64 * 1024,
+    "/leader/bootstrap": 64 * 1024,
+    "/leader/confirm": 64 * 1024,
+    "/wake": 64 * 1024,
+    "/upload-complete": 64 * 1024,
+    "/send": 512 * 1024,
+    "/upload": 8 * 1024 * 1024,
+    "/upload-chunk": 4 * 1024 * 1024,
+}
+_rate_store = {}
+_rate_lock = threading.Lock()
+
+
+def _rate_cfg(name):
+    v = RATE_LIMITS.get(name, (60, 60))
+    if isinstance(v, dict):
+        return int(v.get("limit", 60)), float(v.get("window", 60))
+    if isinstance(v, (tuple, list)):
+        return int(v[0]), float(v[1]) if len(v) > 1 else 60.0
+    return int(v), 60.0
+
+
+def _rate_prune_locked(key, window, now):
+    dq = _rate_store.get(key)
+    if dq is None:
+        dq = _rate_store[key] = deque()
+    while dq and dq[0] <= now - window:
+        dq.popleft()
+    if len(_rate_store) > 10000:
+        # 防攻击者喷大量不同 key/IP 把内存撑爆: 顺手清过期空桶。
+        for k in list(_rate_store):
+            q = _rate_store[k]
+            while q and q[0] <= now - window:
+                q.popleft()
+            if not q and k != key:
+                del _rate_store[k]
+    return dq
+
+
+def _rate_check(key, name):
+    """滑动窗口限流: 允许返回 None 并记一次; 超限返回
+    Retry-After 秒数 (不记本次)。"""
+    limit, window = _rate_cfg(name)
+    now = time.time()
+    with _rate_lock:
+        dq = _rate_prune_locked(key, window, now)
+        if len(dq) >= limit:
+            return max(1, math.ceil(dq[0] + window - now))
+        dq.append(now)
+        return None
+
+
+def _rate_peek(key, name):
+    """只看是否已超限 (不记次): 超限返回 Retry-After, 否则 None。
+    鉴权失败限流用: 先 peek 拦, 响应 401 后再 record。"""
+    limit, window = _rate_cfg(name)
+    now = time.time()
+    with _rate_lock:
+        dq = _rate_prune_locked(key, window, now)
+        if len(dq) >= limit:
+            return max(1, math.ceil(dq[0] + window - now))
+        return None
+
+
+def _rate_record(key, name):
+    _limit, window = _rate_cfg(name)
+    now = time.time()
+    with _rate_lock:
+        _rate_prune_locked(key, window, now).append(now)
+
+
+async def _send_json_error(send, status, detail, extra_headers=None):
+    body = json.dumps({"detail": detail}).encode("utf-8")
+    headers = [(b"content-type", b"application/json"),
+               (b"content-length", str(len(body)).encode("ascii"))]
+    for k, v in (extra_headers or {}).items():
+        headers.append((k.lower().encode("ascii"),
+                        str(v).encode("ascii")))
+    await send({"type": "http.response.start", "status": status,
+                "headers": headers})
+    await send({"type": "http.response.body", "body": body})
+
+
+class _HardeningMiddleware:
+    """限流 + body 上限 + HEAD 排空防护 (内网/公网都挂)。
+    - HEAD /reports、/replies 一律 405: 这两个口默认排空队列,
+      HEAD 不该有副作用 (公网侧守卫更严, HEAD 一律 404)。
+    - /onboard、/leader/bootstrap 按 IP 限流; /send 按 key
+      哈希限流 (无 key 时按 IP, 避免所有无 key 请求挤一个桶)。
+    - 鉴权失败 (401) 按 IP+路径计数, 超阈值后 429。
+    - body 上限: 先看 Content-Length, 再流式读计数 (chunked
+      无长度也拦), 读完重放给下游。"""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+        method = scope.get("method", "")
+        path = scope.get("path", "")
+        if method == "HEAD" and path in ("/reports", "/replies"):
+            await _send_json_error(send, 405, "method not allowed")
+            return
+        client = scope.get("client") or ("unknown", 0)
+        ip = str(client[0]) if client else "unknown"
+        auth_fail_key = f"authfail:{ip}:{path}"
+        retry = _rate_peek(auth_fail_key, "auth_fail_ip_path")
+        if retry is not None:
+            await _send_json_error(
+                send, 429, "too many failed attempts",
+                {"Retry-After": retry})
+            return
+        if method == "POST" and path == "/onboard":
+            retry = _rate_check(f"onboard:{ip}", "onboard_ip")
+        elif method == "POST" and path == "/leader/bootstrap":
+            retry = _rate_check(f"bootstrap:{ip}",
+                                "leader_bootstrap_ip")
+        elif method == "POST" and path == "/send":
+            headers = {k.decode("latin-1").lower(): v.decode("latin-1")
+                       for k, v in scope.get("headers", [])}
+            auth = headers.get("authorization", "")
+            token = auth[7:] if auth.startswith("Bearer ") else ""
+            bucket = ("sendkey:" + hashlib.sha256(
+                token.encode("utf-8")).hexdigest()) if token \
+                else f"sendip:{ip}"
+            retry = _rate_check(bucket, "send_key")
+        else:
+            retry = None
+        if retry is not None:
+            await _send_json_error(send, 429, "rate limited",
+                                   {"Retry-After": retry})
+            return
+        limit = BODY_LIMITS.get(path) if method in (
+            "POST", "PUT", "PATCH") else None
+        if limit is not None:
+            headers = {k.decode("latin-1").lower(): v.decode("latin-1")
+                       for k, v in scope.get("headers", [])}
+            try:
+                declared = int(headers.get("content-length") or "")
+            except ValueError:
+                declared = None
+            if declared is not None and declared > limit:
+                await _send_json_error(send, 413, "request body too large")
+                return
+            body = b""
+            while True:
+                msg = await receive()
+                if msg.get("type") == "http.disconnect":
+                    return
+                if msg.get("type") != "http.request":
+                    continue
+                body += msg.get("body", b"")
+                if len(body) > limit:
+                    await _send_json_error(
+                        send, 413, "request body too large")
+                    return
+                if not msg.get("more_body"):
+                    break
+            replayed = False
+
+            async def replay_receive():
+                nonlocal replayed
+                if not replayed:
+                    replayed = True
+                    return {"type": "http.request", "body": body,
+                            "more_body": False}
+                return {"type": "http.request", "body": b"",
+                        "more_body": False}
+
+            receive = replay_receive
+        status_holder = {}
+
+        async def send_wrapper(msg):
+            if msg.get("type") == "http.response.start":
+                status_holder["status"] = msg.get("status")
+            await send(msg)
+
+        await self.app(scope, receive, send_wrapper)
+        if status_holder.get("status") == 401:
+            _rate_record(auth_fail_key, "auth_fail_ip_path")
+
+
+# 公网白名单: 13 条 API + 瘦身 health。方法+路径精确匹配,
+# 其余 (含 /admin、/config/*、/docs、根路径) 一律 404,
+# 不泄露内网路由存在与否。
+PUBLIC_ROUTES = {
+    ("POST", "/send"),
+    ("POST", "/wake"),
+    ("GET", "/reports"),
+    ("POST", "/report"),
+    ("POST", "/upload"),
+    ("POST", "/upload-chunk"),
+    ("POST", "/upload-complete"),
+    ("GET", "/download"),
+    ("POST", "/onboard"),
+    ("POST", "/leader/bootstrap"),
+    ("GET", "/leader/package"),
+    ("POST", "/leader/confirm"),
+    ("GET", "/health"),
+}
+_PUBLIC_FILES_ROUTE = ("GET", "/files/{worker}/{filename}")
+_HEX = set(b"0123456789abcdefABCDEF")
+
+
+def _valid_public_files_path(raw, path):
+    """校验 /files/<worker>/<filename> 的原始路径: 恰好两段、
+    非空、无点段; 百分号编码只放行非 ASCII (中文名) 与确需
+    编码的标点 (空格、% 等), 编码的字母/数字/斜杠/反斜杠/
+    点/连字符等一律拒 (规范编码, 防绕过)。解码后与 ASGI
+    path 一致才放行。"""
+    parts = raw.split(b"/")
+    if len(parts) != 4 or parts[0] != b"" or parts[1] != b"files":
+        return False
+    decoded = []
+    for seg in parts[2:]:
+        if not seg:
+            return False
+        i = 0
+        while i < len(seg):
+            c = seg[i]
+            if c == 0x25:  # %
+                if i + 2 >= len(seg) or seg[i + 1] not in _HEX \
+                        or seg[i + 2] not in _HEX:
+                    return False
+                val = int(seg[i + 1:i + 3], 16)
+                if val < 128 and (chr(val).isalnum()
+                                  or chr(val) in "/\\.-_~"):
+                    return False
+                if val < 32 or val == 127:
+                    return False
+                i += 3
+            else:
+                if c < 33 or c == 127 or c in b"\\?#":
+                    return False
+                i += 1
+        try:
+            text = unquote_to_bytes(seg).decode("utf-8")
+        except (UnicodeDecodeError, ValueError):
+            return False
+        if text in (".", "..") or "/" in text or "\\" in text \
+                or "\x00" in text:
+            return False
+        decoded.append(text)
+    return path == "/files/" + "/".join(decoded)
+
+
+def _public_request_allowed(method, raw, path):
+    """公网守卫判定: 方法+raw_path 精确匹配白名单才放行。
+    raw_path 是未解码原始字节, 用它判绕过: %2f/%5c/%2e
+    (不分大小写)、//、反斜杠、尾斜杠、大小写不符、前缀
+    误匹配 (/sendXYZ)、点段、编码字母 (/\u0073end 式) 全拒;
+    中文文件名正常百分号编码放行。HEAD 一律拒 (尤其
+    /reports 不得被 HEAD 排空)。"""
+    if method == "HEAD" or not raw.startswith(b"/"):
+        return False
+    lower = raw.lower()
+    if b"%2f" in lower or b"%5c" in lower or b"%2e" in lower:
+        return False
+    if b"\\" in raw or b"//" in raw:
+        return False
+    if len(raw) > 1 and raw.endswith(b"/"):
+        return False
+    if any(seg in (b".", b"..") for seg in raw.split(b"/")):
+        return False
+    if any(c < 33 or c == 127 or c in b"?#" for c in raw):
+        return False
+    if (method, path) in PUBLIC_ROUTES:
+        # 固定路径必须与 raw 逐字节一致 (编码/大小写变体全拒)
+        return raw == path.encode("ascii")
+    if method == "GET" and path.startswith("/files/"):
+        return _valid_public_files_path(raw, path)
+    return False
+
+
+class _PublicGuardMiddleware:
+    """公网监听守卫 (只挂 public_app, 最外层): 给 scope 打
+    musehub_public 标记 (handler 据此瘦身 health),
+    白名单外统一 404。"""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "websocket":
+            await send({"type": "websocket.close", "code": 4404})
+            return
+        if scope.get("type") != "http":
+            # lifespan 放行: public_app 没注册 startup/shutdown,
+            # 真正的启停只在内网 app 触发一次。
+            await self.app(scope, receive, send)
+            return
+        scope["musehub_public"] = True
+        raw = scope.get("raw_path") or scope.get("path", "").encode(
+            "utf-8", "replace")
+        if not _public_request_allowed(scope.get("method", ""), raw,
+                                       scope.get("path", "")):
+            await _send_json_error(send, 404, "not found")
+            return
+        await self.app(scope, receive, send)
+
+
+# FastAPI 文档全关 (内网/公网都不暴露接口清单)。
+app = FastAPI(title="pmo-owner-dispatch", version="2.4",
+              docs_url=None, redoc_url=None, openapi_url=None)
+app.add_middleware(_HardeningMiddleware)
+
+
+def _is_public_request(request):
+    """请求是否来自公网监听 (守卫中间件打的 scope 标记,
+    不看任何请求头, 伪造不了)。"""
+    return bool(request is not None
+                and request.scope.get("musehub_public"))
 
 
 def _check_auth(authorization: str | None):
@@ -1881,28 +2802,47 @@ def _check_auth(authorization: str | None):
     key = get_send_key()
     if not key:
         raise HTTPException(status_code=401, detail="send key not configured")
-    if not secrets.compare_digest(authorization[7:], key):
+    if not secrets.compare_digest(authorization[7:].encode("utf-8"),
+                                  key.encode("utf-8")):
         raise HTTPException(status_code=401, detail="bad bearer token")
 
 
-def _check_upload_auth(authorization: str | None, label: str | None = None):
-    """上传/回单鉴权: 全局 PMO_UPLOAD_KEY 能用; workers.json 里某个
-    技师自己的 upload_key 也能用 (label 是请求体里的 worker 标签,
-    仅向后兼容, 后台不再生成单个 key)。全局 key 与所有技师 key
-    都没配时才报 503。"""
+def _check_upload_auth(authorization: str | None,
+                       label: str | None = None,
+                       public: bool = False,
+                       allow_cross_worker: bool = False):
+    """上传/回单鉴权, 返回身份 {wid, label, kind}:
+    - 技师专属 key (哈希或旧明文): kind=worker, 只认本人。
+      写口 (report/upload/chunk/complete) 的 body worker 必须
+      等于本人 label, 否则 403 (不能冒充别人写); download
+      传 allow_cross_worker=True 时允许凭专属 key 按精确
+      文件名跨技师取素材 (现有受控规则, 记日志), 但仍不能
+      冒充写。
+    - 旧全局上传 key 已作废, 内网与公网都不认 (public 参数
+      保留签名兼容, 不再区分)。
+    - 无人有专属 key 时报 503, 保留旧语义; 其余情况 401。"""
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="missing bearer token")
     token = authorization[7:]
-    if UPLOAD_KEY and secrets.compare_digest(token, UPLOAD_KEY):
-        return
-    if label:
-        for cfg in get_workers().values():
-            if cfg["label"] == label:
-                uk = cfg.get("upload_key") or ""
-                if uk and secrets.compare_digest(token, uk):
-                    return
-    if not UPLOAD_KEY and not any(
-            c.get("upload_key") for c in get_workers().values()):
+    workers = get_workers()
+    token_hash = _hash_upload_key(token)
+    for wid, cfg in workers.items():
+        h = cfg.get("upload_key_hash") or ""
+        legacy = cfg.get("upload_key") or ""
+        if (h and secrets.compare_digest(token_hash, h)) or (
+                legacy and secrets.compare_digest(
+                    token.encode("utf-8"), legacy.encode("utf-8"))):
+            if label is not None and label != cfg["label"] \
+                    and not allow_cross_worker:
+                raise HTTPException(
+                    status_code=403,
+                    detail="worker key can only act as its owner")
+            if label is not None and label != cfg["label"]:
+                log.info("cross-worker download by %s for %s",
+                         cfg["label"], label)
+            return {"wid": wid, "label": cfg["label"], "kind": "worker"}
+    if not any(c.get("upload_key_hash") or c.get("upload_key")
+               for c in workers.values()):
         raise HTTPException(status_code=503, detail="upload not configured")
     raise HTTPException(status_code=401, detail="bad bearer token")
 
@@ -1923,15 +2863,36 @@ def _safe_filename(name):
 
 @app.get("/")
 def root():
-    return {"service": "pmo-owner-dispatch", "version": "2.3",
-            "endpoints": ["/send", "/upload", "/report", "/replies",
-                          "/reports", "/config/workers", "/health",
-                          "/admin"]}
+    return {"service": "pmo-owner-dispatch", "version": "2.4",
+            "endpoints": ["/send", "/upload", "/download", "/report",
+                          "/replies", "/reports", "/config/workers",
+                          "/leader/bootstrap", "/leader/confirm",
+                          "/leader/package", "/leader/download",
+                          "/leader/files", "/health", "/admin"]}
 
 
 @app.get("/health")
-def health():
+def health(request: Request,
+           authorization: str | None = Header(default=None)):
+    """健康检查: 公网监听或无有效 send key 时只回 {status,
+    service} 瘦身版 (不含名单/代理/计数/路径); 内网带有效
+    send key 才回详细版。"""
     snap = MANAGER.snapshot()
+    if snap["browser_up"]:
+        status = "ok"
+    elif snap["browser_started_at"] is None and snap["browser_restarts"] == 0:
+        status = "starting"
+    else:
+        status = "down"
+    send_key = get_send_key()
+    detailed = (not _is_public_request(request) and bool(send_key)
+                and authorization is not None
+                and authorization.startswith("Bearer ")
+                and secrets.compare_digest(
+                    authorization[7:].encode("utf-8"),
+                    send_key.encode("utf-8")))
+    if not detailed:
+        return {"status": status, "service": "pmo-owner-dispatch"}
     presence = list_session_presence()
     workers = []
     if isinstance(presence, dict) and "error" not in presence:
@@ -1942,12 +2903,6 @@ def health():
                             "proxy": proxy.get("server") if proxy else None,
                             "session_present": bool(p.get("present")),
                             "session_enabled": bool(p.get("enabled"))})
-    if snap["browser_up"]:
-        status = "ok"
-    elif snap["browser_started_at"] is None and snap["browser_restarts"] == 0:
-        status = "starting"
-    else:
-        status = "down"
     return {
         "status": status,
         "service": "pmo-owner-dispatch",
@@ -1967,7 +2922,10 @@ def health():
         },
         "workers": workers,
         "session_file_error": presence.get("error") if isinstance(presence, dict) else None,
-        "upload": {"configured": bool(UPLOAD_KEY),
+        "access_mode": effective_access()["mode"],
+        "upload": {"configured": any(
+                       c.get("upload_key_hash") or c.get("upload_key")
+                       for c in get_workers().values()),
                    "deliveries_dir": DELIVERIES_DIR,
                    "deliveries_host_dir": DELIVERIES_HOST_DIR},
         "reports": {"queued": REPORTS.queued_count()},
@@ -1975,13 +2933,26 @@ def health():
     }
 
 
+@app.get("/debug/inflight")
+def debug_inflight(authorization: str | None = Header(default=None)):
+    """调试用: 看当前各技师的在途 (按暗号记的 key + 派出时间)。
+    需 send key。2026-12-08 1-48 排障临时加, 稳定后可删。"""
+    _check_auth(authorization)
+    with _IN_FLIGHT_LOCK:
+        _prune_in_flight_locked(time.time())
+        return {"in_flight": {wid: sorted(entries.keys())
+                              for wid, entries in _IN_FLIGHT.items()}}
+
+
 @app.post("/upload")
-def upload(body: dict, authorization: str | None = Header(default=None)):
+def upload(body: dict, request: Request,
+           authorization: str | None = Header(default=None)):
     """工人交文件: {"worker": "<label>", "filename": "...",
     "content_base64": "..."} -> {"ok": true, "path": 宿主机绝对路径}。
     只要文件口, 不要任务 ID、不要回单逻辑、不要底账。"""
     label = body.get("worker", "")
-    _check_upload_auth(authorization, label)
+    _check_upload_auth(authorization, label,
+                       public=_is_public_request(request))
     if label not in {c["label"] for c in get_workers().values()}:
         raise HTTPException(
             status_code=400,
@@ -1996,6 +2967,8 @@ def upload(body: dict, authorization: str | None = Header(default=None)):
         data = base64.b64decode(content_b64, validate=True)
     except Exception:  # noqa: BLE001
         raise HTTPException(status_code=400, detail="bad base64")
+    if len(data) > _max_file_bytes():
+        raise HTTPException(status_code=413, detail="file too large")
     dest_dir = os.path.join(DELIVERIES_DIR, label)
     try:
         os.makedirs(dest_dir, exist_ok=True)
@@ -2010,6 +2983,253 @@ def upload(body: dict, authorization: str | None = Header(default=None)):
     host_path = f"{DELIVERIES_HOST_DIR}/{label}/{filename}"
     log.info("upload ok worker=%s file=%s size=%d", label, filename, len(data))
     return {"ok": True, "path": host_path}
+
+
+# --- 分片上传 (/upload-chunk + /upload-complete) ---
+# 背景: 旧隧道代理会丢大 POST。2026-12-12 实测:
+# 2.6MB 文件 (约 3.5MB JSON 体) 能过, 更大的 MP4 在约 50 分钟重试里一次
+# 都到不了 NAS, 服务端无任何痕迹。分片 1MB 原始字节, 单片 base64 后
+# 约 1.4MB JSON, 远低于已验证能过的体量, 留足余量。
+# /upload 原接口一字不动, 小文件继续走它。
+CHUNK_SIZE_MAX = 2 * 1024 * 1024   # 单分片解码后上限 2MB (硬拒)
+CHUNK_TTL_S = 24 * 3600            # 未完成的 chunk 目录保留 24 小时
+
+
+def _max_file_bytes():
+    """单文件总量配额 (可被测试调小模块级 MAX_FILE_BYTES)。"""
+    try:
+        v = int(MAX_FILE_BYTES)
+    except (TypeError, ValueError):
+        return 512 * 1024 * 1024
+    return v if v > 0 else 512 * 1024 * 1024
+
+
+def _chunk_total_max():
+    """total_chunks 上限随总量配额收紧: 按每片至少 256KiB
+    估算 (标准客户端 1MiB/片, 留 4 倍余量给小片客户端),
+    封顶 10000; 下限 1024 保证小配额配置下正常分片流程
+    仍走得通 (真正的总量拦截在 upload-complete 拼装处)。"""
+    return max(1024, min(10000, math.ceil(
+        _max_file_bytes() / (256 * 1024))))
+
+
+CHUNK_TOTAL_MAX = _chunk_total_max()
+_UPLOAD_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def _chunk_dir(label, upload_id):
+    """分片暂存目录: DELIVERIES_DIR/<label>/.chunks/<upload_id>/。"""
+    return os.path.join(DELIVERIES_DIR, label, ".chunks", upload_id)
+
+
+def _valid_upload_id(upload_id):
+    return isinstance(upload_id, str) and bool(
+        _UPLOAD_ID_RE.match(upload_id))
+
+
+def _valid_chunk_counts(chunk_index, total_chunks):
+    """chunk_index/total_chunks 须为整数 (bool 不算), total_chunks
+    1..CHUNK_TOTAL_MAX, chunk_index 在 [0, total_chunks) 内。"""
+    if (isinstance(chunk_index, bool) or isinstance(total_chunks, bool)
+            or not isinstance(chunk_index, int)
+            or not isinstance(total_chunks, int)):
+        return False
+    if total_chunks < 1 or total_chunks > _chunk_total_max():
+        return False
+    return 0 <= chunk_index < total_chunks
+
+
+def _prune_old_chunks():
+    """best-effort: 清掉 .chunks 下超过 24 小时的旧目录。
+    每次 /upload-chunk 时顺手跑一次; 失败只记日志, 不影响本次上传。"""
+    try:
+        for label in os.listdir(DELIVERIES_DIR):
+            chunks_root = os.path.join(DELIVERIES_DIR, label, ".chunks")
+            if not os.path.isdir(chunks_root):
+                continue
+            now = time.time()
+            for uid in os.listdir(chunks_root):
+                d = os.path.join(chunks_root, uid)
+                try:
+                    if (os.path.isdir(d)
+                            and now - os.path.getmtime(d) > CHUNK_TTL_S):
+                        shutil.rmtree(d)
+                        log.info("chunk prune label=%s upload_id=%s",
+                                 label, uid)
+                except Exception as e:  # noqa: BLE001
+                    log.warning("chunk prune failed %s: %s", d, e)
+    except Exception as e:  # noqa: BLE001
+        log.warning("chunk prune failed: %s", e)
+
+
+@app.post("/upload-chunk")
+def upload_chunk(body: dict, request: Request,
+                 authorization: str | None = Header(default=None)):
+    """收一个分片: {"worker", "filename", "upload_id", "chunk_index",
+    "total_chunks", "content_base64"} -> {"ok": true, "chunk_index", "size"}。
+    鉴权与 /upload 同 key。分片写 DELIVERIES_DIR/<label>/.chunks/
+    <upload_id>/NNNNNN.part; 同 index 重发直接覆盖 (幂等, 可断点续传)。
+    单分片解码后超过 2MB 拒绝。"""
+    label = body.get("worker", "")
+    _check_upload_auth(authorization, label,
+                       public=_is_public_request(request))
+    if label not in {c["label"] for c in get_workers().values()}:
+        raise HTTPException(
+            status_code=400,
+            detail="worker must be a registered label (e.g. 88号技师)")
+    filename = _safe_filename(body.get("filename", ""))
+    if not filename:
+        raise HTTPException(status_code=400, detail="bad filename")
+    upload_id = body.get("upload_id", "")
+    if not _valid_upload_id(upload_id):
+        raise HTTPException(status_code=400, detail="bad upload_id")
+    chunk_index = body.get("chunk_index")
+    total_chunks = body.get("total_chunks")
+    if not _valid_chunk_counts(chunk_index, total_chunks):
+        raise HTTPException(
+            status_code=400,
+            detail="bad chunk_index/total_chunks")
+    content_b64 = body.get("content_base64", "")
+    if not isinstance(content_b64, str) or not content_b64:
+        raise HTTPException(status_code=400, detail="content_base64 required")
+    try:
+        data = base64.b64decode(content_b64, validate=True)
+    except Exception:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail="bad base64")
+    if len(data) > CHUNK_SIZE_MAX:
+        raise HTTPException(status_code=400, detail="chunk too large")
+    cdir = _chunk_dir(label, upload_id)
+    try:
+        os.makedirs(cdir, exist_ok=True)
+        part = os.path.join(cdir, f"{chunk_index:06d}.part")
+        tmp = part + f".tmp-{os.getpid()}-{threading.get_ident()}"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, part)
+        _prune_old_chunks()
+    except Exception as e:  # noqa: BLE001
+        log.error("upload-chunk failed worker=%s file=%s upload_id=%s "
+                  "chunk=%d: %s", label, filename, upload_id, chunk_index, e)
+        raise HTTPException(status_code=500, detail="write failed")
+    log.info("upload-chunk ok worker=%s file=%s upload_id=%s chunk=%d/%d "
+             "size=%d", label, filename, upload_id, chunk_index,
+             total_chunks, len(data))
+    return {"ok": True, "chunk_index": chunk_index, "size": len(data)}
+
+
+@app.post("/upload-complete")
+def upload_complete(body: dict, request: Request,
+                    authorization: str | None = Header(default=None)):
+    """合片: {"worker", "filename", "upload_id", "total_chunks", "sha256"}。
+    缺片时返回 {"ok": false, "missing": [...]} (HTTP 200, 客户端只补缺的
+    片再调一次 complete); 齐了就按序拼成 tmp 文件、算 sha256 校验 (不对
+    就删文件报 400)、os.replace 原子落盘 (与 /upload 同写法)、清掉
+    chunk 目录, 返回 {"ok": true, "path", "size"}, 并打一条与 /upload
+    同格式的 "upload ok" 日志。"""
+    label = body.get("worker", "")
+    _check_upload_auth(authorization, label,
+                       public=_is_public_request(request))
+    if label not in {c["label"] for c in get_workers().values()}:
+        raise HTTPException(
+            status_code=400,
+            detail="worker must be a registered label (e.g. 88号技师)")
+    filename = _safe_filename(body.get("filename", ""))
+    if not filename:
+        raise HTTPException(status_code=400, detail="bad filename")
+    upload_id = body.get("upload_id", "")
+    if not _valid_upload_id(upload_id):
+        raise HTTPException(status_code=400, detail="bad upload_id")
+    total_chunks = body.get("total_chunks")
+    if (isinstance(total_chunks, bool)
+            or not isinstance(total_chunks, int)
+            or total_chunks < 1 or total_chunks > _chunk_total_max()):
+        raise HTTPException(status_code=400, detail="bad total_chunks")
+    sha256 = body.get("sha256", "")
+    if (not isinstance(sha256, str)
+            or not re.fullmatch(r"[0-9a-fA-F]{64}", sha256)):
+        raise HTTPException(status_code=400, detail="bad sha256")
+    cdir = _chunk_dir(label, upload_id)
+    missing = [i for i in range(total_chunks)
+               if not os.path.isfile(os.path.join(cdir, f"{i:06d}.part"))]
+    # 总量配额: 已到分片总和超配额就拒绝并清理暂存 (哪怕还缺
+    # 片, 拼出来也必然超配额, 留着只占盘)。
+    missing_set = set(missing)
+    staged = sum(os.path.getsize(os.path.join(cdir, f"{i:06d}.part"))
+                 for i in range(total_chunks) if i not in missing_set)
+    if staged > _max_file_bytes():
+        shutil.rmtree(cdir, ignore_errors=True)
+        raise HTTPException(status_code=413, detail="file too large")
+    if missing:
+        return {"ok": False, "missing": missing}
+    dest_dir = os.path.join(DELIVERIES_DIR, label)
+    try:
+        os.makedirs(dest_dir, exist_ok=True)
+        dest = os.path.join(dest_dir, filename)
+        tmp = dest + f".tmp-{os.getpid()}-{threading.get_ident()}"
+        h = hashlib.sha256()
+        written = 0
+        with open(tmp, "wb") as out:
+            for i in range(total_chunks):
+                with open(os.path.join(cdir, f"{i:06d}.part"), "rb") as pf:
+                    while True:
+                        block = pf.read(1024 * 1024)
+                        if not block:
+                            break
+                        written += len(block)
+                        if written > _max_file_bytes():
+                            # 拼装途中超配额 (分片被并发改大等):
+                            # 删 tmp + 清暂存, 报 413。
+                            out.close()
+                            os.remove(tmp)
+                            shutil.rmtree(cdir, ignore_errors=True)
+                            raise HTTPException(
+                                status_code=413, detail="file too large")
+                        h.update(block)
+                        out.write(block)
+        if h.hexdigest() != sha256.lower():
+            os.remove(tmp)
+            raise HTTPException(status_code=400, detail="sha256 mismatch")
+        os.replace(tmp, dest)
+        size = os.path.getsize(dest)
+        shutil.rmtree(cdir, ignore_errors=True)
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001
+        log.error("upload-complete failed worker=%s file=%s upload_id=%s: %s",
+                  label, filename, upload_id, e)
+        raise HTTPException(status_code=500, detail="write failed")
+    host_path = f"{DELIVERIES_HOST_DIR}/{label}/{filename}"
+    log.info("upload ok worker=%s file=%s size=%d", label, filename, size)
+    return {"ok": True, "path": host_path, "size": size}
+
+
+@app.get("/download")
+def download(request: Request, worker: str = "", filename: str = "",
+             authorization: str | None = Header(default=None)):
+    """技师取文件: GET /download?worker=<label>&filename=<name>
+    -> 文件本身 (FileResponse)。鉴权与 /upload 同 key (全局上传 key,
+    技师已有, 不新发 key)。只读 /deliveries/<label>/ 下的文件,
+    文件名经 _safe_filename 清洗, 防穿目录。
+    拼片、跨技师取素材就靠这个口 (2026-12-08 刑天成片 1-57 卡住:
+    汇合技师下不来别家技师的镜头文件, /download 当时是 404)。"""
+    # 专属 key 允许跨技师按精确文件名取素材 (受控规则, 鉴权
+    # 处记日志); 全局 key 只在内网可用。
+    _check_upload_auth(authorization, worker,
+                       public=_is_public_request(request),
+                       allow_cross_worker=True)
+    if worker not in {c["label"] for c in get_workers().values()}:
+        raise HTTPException(
+            status_code=400,
+            detail="worker must be a registered label (e.g. 88号技师)")
+    fname = _safe_filename(filename)
+    if not fname:
+        raise HTTPException(status_code=400, detail="bad filename")
+    path = os.path.join(DELIVERIES_DIR, worker, fname)
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="file not found")
+    log.info("download ok worker=%s file=%s size=%d", worker, fname,
+             os.path.getsize(path))
+    return FileResponse(path, filename=fname)
 
 
 @app.get("/replies")
@@ -2030,42 +3250,304 @@ def replies(authorization: str | None = Header(default=None),
 
 @app.post("/onboard")
 def onboard(body: dict):
-    """技师凭一次性入编口令取上传 key: {"token": "<口令>"}
-    -> {"ok": true, "upload_key": "<key>", "worker": "<label>"}。
-    口令 10 分钟有效、用一次作废 (核销后立即失效)。不用 Bearer 鉴权,
-    口令本身就是凭证 (高熵、一次性、短有效期)。key 只返回一次,
-    技师拿到就存进 ~/.musehub/upload-key.txt (600 权限), 不要发聊天。
-    口令本身不记日志; 失败时统一报 invalid or expired, 不区分原因。"""
+    """技师凭一次性入编口令取专属上传 key: {"token": "<口令>"}
+    -> {"ok": true, "upload_key": "<专属 key>", "worker": "<label>",
+    "access_mode", "musehub_url", "proxy"}。
+    口令 10 分钟有效、用一次作废, 服务端只存哈希。不用 Bearer
+    鉴权, 口令本身就是凭证 (高熵、一次性、短有效期)。兑换时
+    现签发该技师的专属 key (只存哈希, 明文只返回这一次),
+    不再返回全局 key; 旧专属 key 随即失效。技师存进
+    ~/.musehub/upload-key.txt (600 权限), 不要发聊天。
+    技师已不存在时报 409 且不核销口令 (有效期内把技师加回来
+    还能再兑); 核销与发 key 在同一把锁内完成, 并发兑换同一
+    口令只有一个能成功。口令本身不记日志; 无效统一报
+    invalid or expired, 不区分原因。"""
     token = body.get("token", "")
-    rec = _redeem_onboard_token(token)
+    with _onboard_tokens_lock:
+        rec = _peek_onboard_token(token)
+        if not rec:
+            raise HTTPException(status_code=401,
+                                detail="invalid or expired token")
+        workers = get_workers()
+        wid = rec.get("worker")
+        if wid not in workers:
+            # 兼容旧记录 worker 存的是 label 的情况
+            wid = next((w for w, c in workers.items()
+                        if c.get("label") == rec.get("label")), None)
+        if wid is None:
+            raise HTTPException(status_code=409,
+                                detail="worker no longer exists")
+        if not _redeem_onboard_token(token):
+            raise HTTPException(status_code=401,
+                                detail="invalid or expired token")
+        key = issue_worker_upload_key(wid)
+        if not key:
+            # 极小概率: 核销后技师被并发删除。口令已核销,
+            # 需后台重新签发口令 (技师加回来后走新口令)。
+            raise HTTPException(status_code=409,
+                                detail="worker no longer exists")
+        label = get_workers()[wid]["label"]
+    eff = effective_access()
+    log.info("onboard token redeemed for worker %s", label)
+    return {"ok": True, "upload_key": key, "worker": label,
+            "worker_id": wid, "access_mode": eff["mode"],
+            "musehub_url": eff["url"], "proxy": eff["proxy"]}
+
+
+@app.post("/leader/bootstrap")
+def leader_bootstrap(body: dict):
+    """领队凭一次性口令兑换配置: {"token": "<口令>"} 一次返回
+    {send_key, musehub_url, package{filename, version, sha256, size,
+    download_path, content_base64(小包内联)}, workers(脱敏名册, 仅
+    ID/名字), dashboard_enabled: false, confirm_path, download_path}。
+    口令 30 分钟有效、用一次作废、绑定领队账号、与技师口令分作用域;
+    服务端只存哈希。兑换即失效。发送 key 只经本口返回一次,
+    不进安装单文本、不记日志。包缺失时报 503 且不核销口令。
+    不含天上人间 (dashboard_enabled 恒 false)。"""
+    # 包约定 body {"code": ...}; token 作别名兼容。
+    token = body.get("code") or body.get("token", "")
+    rec = _peek_leader_token(token)
     if not rec:
         raise HTTPException(status_code=401, detail="invalid or expired token")
-    key = _load_upload_key()
+    leader = load_leader_record()
+    if not leader.get("account_id") \
+            or leader.get("account_id") != rec.get("account_id"):
+        raise HTTPException(
+            status_code=401,
+            detail="token does not match current leader")
+    try:
+        pkg = build_leader_package()
+    except LeaderPackageError as e:
+        log.warning("leader bootstrap refused: %s", e)
+        raise HTTPException(status_code=503, detail=str(e))
+    key = get_send_key()
     if not key:
-        raise HTTPException(status_code=503, detail="upload key not configured")
-    log.info("onboard token redeemed for worker %s", rec.get("label"))
-    return {"ok": True, "upload_key": key, "worker": rec.get("label")}
+        raise HTTPException(status_code=503, detail="send key not configured")
+    # 一切就绪才核销; 并发兑换同一口令只有一个能走到返回。
+    if not _consume_leader_token(token):
+        raise HTTPException(status_code=401, detail="invalid or expired token")
+    log.info("leader bootstrap token redeemed for %s", rec.get("label"))
+    package = {"filename": pkg["filename"], "version": pkg["version"],
+               "sha256": pkg["sha256"], "size": pkg["size"],
+               "download_path": "/leader/package",
+               "content_base64": (
+                   base64.b64encode(pkg["data"]).decode("ascii")
+                   if pkg["size"] <= LEADER_PACKAGE_INLINE_MAX else None)}
+    eff = effective_access()
+    musehub_url = eff["url"]
+    roster = leader_roster()
+    return {"ok": True,
+            "leader": {"account_id": rec.get("account_id"),
+                       "label": leader.get("label") or rec.get("label")},
+            "send_key": key,
+            "musehub_url": musehub_url,
+            "access_mode": eff["mode"],
+            "roster": roster,
+            "workers": roster,
+            "dashboard": False,
+            "dashboard_enabled": False,
+            "package_version": pkg["version"],
+            "package": package,
+            # 领队 VM 访问 musehub 的代理: 恒为空串
+            # (直连公网地址, 不走隧道代理)。
+            "proxy": eff["proxy"],
+            # fetch_file.py 用: {worker} 可填 roster id 或名字, {filename} 文件名。
+            "file_url_template":
+                "{musehub_url}/files/{worker}/{filename}",
+            "confirm_path": "/leader/confirm",
+            "download_path": "/leader/download"}
+
+
+@app.post("/leader/confirm")
+def leader_confirm(body: dict,
+                   authorization: str | None = Header(default=None)):
+    """领队装完确认: Header Bearer <send_key>,
+    {"account_id"(可选), "version"/"package_version"(可选),
+     "result": "ok"|"failed", "detail"(可选)}。
+    ok -> 后台状态变已配置; failed -> 失败 (可重派安装单)。"""
+    _check_auth(authorization)
+    leader = load_leader_record()
+    aid = leader.get("account_id")
+    if not aid:
+        raise HTTPException(status_code=409, detail="no leader configured")
+    given = str(body.get("account_id") or "").strip()
+    if given and given != aid:
+        raise HTTPException(
+            status_code=403, detail="account_id does not match leader")
+    # 包约定 body {"version", "ok", "detail"}; result 作别名兼容。
+    if isinstance(body.get("ok"), bool):
+        result = "ok" if body["ok"] else "failed"
+    else:
+        result = str(body.get("result") or "ok").strip().lower()
+    if result not in ("ok", "failed"):
+        raise HTTPException(
+            status_code=400, detail="result must be ok or failed")
+    version = body.get("package_version") or body.get("version") or ""
+    if not isinstance(version, str):
+        version = str(version)
+    detail = body.get("detail") or ""
+    if not isinstance(detail, str):
+        detail = str(detail)
+    state = set_leader_config_state(
+        "configured" if result == "ok" else "failed",
+        detail=detail or ("领队已确认配置完成" if result == "ok"
+                          else "领队回报配置失败"),
+        package_version=version[:100] or None, account_id=aid)
+    if state is None:
+        raise HTTPException(status_code=409, detail="leader changed")
+    log.info("leader confirm result=%s version=%s", result, version[:100])
+    return {"ok": True, "leader": {"account_id": aid,
+                                   "label": leader.get("label")},
+            **state}
+
+
+@app.get("/leader/package")
+def leader_package(authorization: str | None = Header(default=None),
+                   x_leader_code: str | None = Header(default=None)):
+    """领队下载配置包 zip。两种鉴权:
+    - Header Bearer <send_key> (已配置领队更新包);
+    - Header X-Leader-Code: <一次性口令> (安装第一步拉包用, 只校验
+      不核销, 口令留给 install.py 随后 bootstrap 兑换; 口令走 header
+      不进 URL, 避免落进访问日志)。
+    与 bootstrap/安装单里的 sha256 对应 (确定性打包); 包缺失报 503。"""
+    if x_leader_code:
+        rec = _peek_leader_token(x_leader_code)
+        leader = load_leader_record()
+        if not rec or leader.get("account_id") != rec.get("account_id"):
+            raise HTTPException(status_code=401,
+                                detail="invalid or expired code")
+    else:
+        _check_auth(authorization)
+    try:
+        pkg = build_leader_package()
+    except LeaderPackageError as e:
+        raise HTTPException(status_code=503, detail=str(e))
+    return Response(content=pkg["data"], media_type="application/zip",
+                    headers={
+                        "Content-Disposition":
+                            f'attachment; filename="{pkg["filename"]}"',
+                        "X-Package-Sha256": pkg["sha256"],
+                        "X-Package-Version": pkg["version"]})
+
+
+@app.get("/leader/download")
+def leader_download(worker: str = "", filename: str = "", path: str = "",
+                    authorization: str | None = Header(default=None)):
+    """领队取交付文件: Header Bearer <send_key> (技师 /download 不变)。
+    两种问法: ?worker=<label>&filename=<name> (与技师口同款), 或
+    ?path=<label>/<文件名> (可带子目录)。只读交付目录, 防路径穿越。"""
+    _check_auth(authorization)
+    if path:
+        target = resolve_leader_delivery_path(path)
+        if not target:
+            raise HTTPException(status_code=404, detail="file not found")
+        return FileResponse(target, filename=os.path.basename(target))
+    label = _resolve_worker_label(worker)
+    if not label:
+        raise HTTPException(
+            status_code=400,
+            detail="worker must be a registered worker id or label")
+    fname = _safe_filename(filename)
+    if not fname:
+        raise HTTPException(status_code=400, detail="bad filename")
+    target = resolve_leader_delivery_path(f"{label}/{fname}")
+    if not target:
+        raise HTTPException(status_code=404, detail="file not found")
+    log.info("leader download ok worker=%s file=%s size=%d",
+             label, fname, os.path.getsize(target))
+    return FileResponse(target, filename=fname)
+
+
+@app.get("/leader/files")
+def leader_files(worker: str = "",
+                 authorization: str | None = Header(default=None)):
+    """领队列某技师交付目录: Header Bearer <send_key>,
+    ?worker=<label> -> {files: [{filename, size, mtime}]} (只列顶层,
+    不含 .chunks 暂存)。"""
+    _check_auth(authorization)
+    label = _resolve_worker_label(worker)
+    if not label:
+        raise HTTPException(
+            status_code=400,
+            detail="worker must be a registered worker id or label")
+    base = os.path.join(DELIVERIES_DIR, label)
+    files = []
+    try:
+        for name in sorted(os.listdir(base)):
+            full = os.path.join(base, name)
+            if name == ".chunks" or not os.path.isfile(full) \
+                    or os.path.islink(full):
+                continue
+            st = os.stat(full)
+            files.append({"filename": name, "size": st.st_size,
+                          "mtime": st.st_mtime})
+    except FileNotFoundError:
+        files = []
+    return {"ok": True, "worker": label, "files": files}
+
+
+@app.get("/files/{worker}/{filename}")
+def leader_file_by_path(worker: str, filename: str,
+                        authorization: str | None = Header(default=None)):
+    """领队取交付文件 (路径版): GET /files/<worker id或名字>/<文件名>,
+    Header Bearer <send_key>。bootstrap 下发的 file_url_template 指向
+    这里, fetch_file.py 据此取文件核大小。只读交付目录, 防穿越。"""
+    _check_auth(authorization)
+    label = _resolve_worker_label(worker)
+    if not label:
+        raise HTTPException(status_code=404, detail="file not found")
+    fname = _safe_filename(filename)
+    if not fname:
+        raise HTTPException(status_code=400, detail="bad filename")
+    target = resolve_leader_delivery_path(f"{label}/{fname}")
+    if not target:
+        raise HTTPException(status_code=404, detail="file not found")
+    return FileResponse(target, filename=fname)
+
+
+def _maybe_mark_installed(label, code, result, filename):
+    """安装单自测完成时记 installed: 传完 resident-test.txt 且结果
+    以“已传完”开头, 说明两个常驻脚本已装好并跑通。code 不再参与
+    判断 (暗号已从流程里拿掉, code 只是参考值)。写 workers.json
+    的 installed 标记 (按 wid, 改名不受影响); 写失败只记日志,
+    绝不影响回单本身。"""
+    try:
+        if filename == "resident-test.txt" \
+                and (result or "").startswith("已传完"):
+            workers = get_workers()
+            wid = next((w for w, c in workers.items()
+                        if c.get("label") == label), None)
+            if wid and not workers[wid].get("installed"):
+                workers[wid]["installed"] = True
+                save_workers_config(workers)
+                log.info("worker %s install verified, marked installed", label)
+    except Exception as e:  # noqa: BLE001
+        log.warning("mark installed failed for %s: %s", label, e)
 
 
 @app.post("/report")
-def report(body: dict, authorization: str | None = Header(default=None)):
-    """工人推回单: {"worker": "<label>", "code": "<暗号>",
+def report(body: dict, request: Request,
+           authorization: str | None = Header(default=None)):
+    """工人推回单: {"worker": "<label>", "code": "<参考值>" (可选),
     "result": "<简短结果>", "file": "<文件名>" (可选)}
     -> {"ok": true, "id": "<report id>", "duplicate": false}。
-    鉴权与 /upload 同 key (PMO_UPLOAD_KEY, 工人已有, 不新发 key)。
-    code 是派单里给的暗号, 领队凭它对账; 同一 (worker, code, result)
+    鉴权与 /upload 同 key (技师专属 upload key, 工人已有)。
+    code 不再是匹配键, 只是参考值 (过渡期固定"回复", 缺了/空了也收,
+    默认记"回复"); 回单按人 (worker label) 匹配。同一 (worker, code, result)
     重复推只记一次 (id 去重, duplicate=true)。
     只要回单口, 不要任务 ID、不要底账。"""
     label = body.get("worker", "")
-    _check_upload_auth(authorization, label)
+    _check_upload_auth(authorization, label,
+                       public=_is_public_request(request))
     if label not in {c["label"] for c in get_workers().values()}:
         raise HTTPException(
             status_code=400,
             detail="worker must be a registered label (e.g. 88号技师)")
     code = body.get("code", "")
     if not isinstance(code, str) or not code.strip():
-        raise HTTPException(status_code=400, detail="code required")
-    code = code.strip()[:REPORTS_MAX_CODE]
+        code = "回复"
+    else:
+        code = code.strip()[:REPORTS_MAX_CODE]
     result = body.get("result", "")
     if not isinstance(result, str) or not result.strip():
         raise HTTPException(status_code=400, detail="result required")
@@ -2077,7 +3559,8 @@ def report(body: dict, authorization: str | None = Header(default=None)):
             raise HTTPException(status_code=400, detail="bad file name")
     rid, is_new = REPORTS.add(label, code, result, filename or None)
     if is_new:
-        _mark_task_reported(label)  # 新回单才减在途, 重复回单不减
+        _mark_task_reported(label, code)  # 新回单才销在途, 重复回单不销
+        _maybe_mark_installed(label, code, result, filename or None)
     return {"ok": True, "id": rid, "duplicate": not is_new}
 
 
@@ -2107,6 +3590,10 @@ def _public_worker(wid, cfg, tests=None):
         test = None
     return {"id": wid, "label": cfg["label"], "proxy": cfg["proxy"],
             "proxy_test": test, "account_id": cfg.get("account_id") or "",
+            "installed": bool(cfg.get("installed")),
+            # 只给布尔, 哈希/明文绝不返回给领队。
+            "has_upload_key": bool(cfg.get("upload_key_hash")
+                                   or cfg.get("upload_key")),
             **_normalize_profile(cfg)}
 
 
@@ -2158,16 +3645,20 @@ def config_workers_post(body: dict, authorization: str | None = Header(default=N
             raise HTTPException(status_code=400,
                                 detail=f"worker {wid}: bad status: "
                                 f"{profile['status']}")
-        # account_id / upload_key 不在旧接口的 payload 里时, 从现存配置
-        # 里保留 (面板 round-trip 不会把它们洗掉); payload 里给了就用给的。
+        # account_id / installed 不在 payload 里时从现存配置保留
+        # (面板 round-trip 不洗掉关联与安装标记)。专属 key 的
+        # 哈希/明文绝不接受 payload 传入、也不返回: 一律从现存
+        # 配置保留 (save_workers_config 另有一层保全)。
         existing = get_workers().get(wid, {})
         aid = it.get("account_id")
-        uk = it.get("upload_key")
-        workers[wid] = {"label": label, "proxy": proxy, **profile,
-                        "account_id": aid if isinstance(aid, str) and aid
-                        else existing.get("account_id", ""),
-                        "upload_key": uk if isinstance(uk, str) and uk
-                        else existing.get("upload_key", "")}
+        workers[wid] = {
+            "label": label, "proxy": proxy, **profile,
+            "account_id": aid if isinstance(aid, str) and aid
+            else existing.get("account_id", ""),
+            "upload_key": existing.get("upload_key", ""),
+            "upload_key_hash": existing.get("upload_key_hash", ""),
+            "installed": bool(it["installed"]) if "installed" in it
+            else bool(existing.get("installed"))}
     save_workers_config(workers)
     # 代理换了, 针对旧代理的测试结果作废; 但若存的测试结果正是针对
     # 新代理测的 (面板保存前先点了测试), 保留它, 快照区直接显示。
@@ -2228,6 +3719,46 @@ def config_test_proxy(body: dict, authorization: str | None = Header(default=Non
     return out
 
 
+# /send 幂等缓存: {(worker, idempotency_key): {state, expires_at,
+# message_hash, status, body}}。10 分钟内同 key+worker 重复请求
+# 返回缓存结果不重复发 (含失败结果, 幂等语义); 进行中的重复
+# 请求等第一条完成再返回同一结果。无 idempotency_key 行为不变。
+SEND_IDEMPOTENCY_TTL_S = 600
+_send_idem = {}
+_send_idem_cond = threading.Condition()
+
+
+def _do_send(worker, message, body):
+    """实际发送一遍, 返回 (status, dict)。"""
+    # 观察器已撤 (2026-12-08): WATCHER_ENABLED=False, 这里不再挂页。
+    # watch 参数保留兼容, 但总开关关着时不起作用。回单只走 POST /report;
+    # 文件类单子传完后由常驻脚本再推一条"已传完"回单, 领队凭回单取文件。
+    if WATCHER_ENABLED and body.get("watch"):
+        WATCHER.mark_needed(worker)
+    # 先登记在途再发: 技师回得比 sender 的尾部校验还快时, 回单
+    # 到达时在途里必须已经有这一单, 否则回单销不掉、单子变孤儿
+    # (2026-12-08 1-50: 回单 14:50:44 到, _mark_task_sent 14:50:45
+    # 才跑, 回单撞上空在途)。发失败则撤掉登记。
+    _code = body.get("code") if isinstance(body.get("code"), str) else None
+    _mark_task_sent(worker, _code)
+    out = MANAGER.send(worker, message)
+    if out.get("ok"):
+        return 200, {"ok": True, "verified": out.get("verified", False),
+                     "worker": worker,
+                     "label": get_workers()[worker]["label"],
+                     "detail": out.get("detail", ""),
+                     "elapsed_s": out.get("elapsed_s")}
+    _unmark_task_sent(worker, _code)  # 没发出去, 撤掉刚登记的在途
+    err = out.get("error", "send_failed")
+    status = 502 if err in ("session_expired", "send_failed",
+                            "browser_restart_failed", "proxy_failed") else 503
+    if err == "not_in_main_chat":
+        status = 502
+    return status, {"ok": False, "verified": False, "worker": worker,
+                    "label": get_workers()[worker]["label"], "error": err,
+                    "detail": out.get("detail", "")}
+
+
 @app.post("/send")
 def send(body: dict, authorization: str | None = Header(default=None)):
     _check_auth(authorization)
@@ -2243,27 +3774,97 @@ def send(body: dict, authorization: str | None = Header(default=None)):
         raise HTTPException(
             status_code=400,
             detail=f"message too long (max {MAX_MESSAGE_LEN} chars)")
-    # 观察器已撤 (2026-12-08): WATCHER_ENABLED=False, 这里不再挂页。
-    # watch 参数保留兼容, 但总开关关着时不起作用。回单只走 POST /report;
-    # 文件类单子传完后由常驻脚本再推一条“已传完”回单, 领队凭回单取文件。
-    if WATCHER_ENABLED and body.get("watch"):
-        WATCHER.mark_needed(worker)
-    out = MANAGER.send(worker, message)
+    idem_key = body.get("idempotency_key")
+    if idem_key is not None and not isinstance(idem_key, str):
+        raise HTTPException(status_code=400,
+                            detail="idempotency_key must be a string")
+    idem_key = (idem_key or "").strip()
+    if len(idem_key) > 128:
+        raise HTTPException(
+            status_code=400,
+            detail="idempotency_key too long (max 128 chars)")
+    if not idem_key:
+        status, out = _do_send(worker, message, body)
+        return JSONResponse(out, status_code=status)
+    cache_key = (worker, idem_key)
+    msg_hash = hashlib.sha256(message.encode("utf-8")).hexdigest()
+    deadline = time.time() + SEND_DEADLINE + 60
+    with _send_idem_cond:
+        while True:
+            now = time.time()
+            for k in [k for k, v in _send_idem.items()
+                      if v.get("expires_at", 0) <= now
+                      and v.get("state") == "done"]:
+                del _send_idem[k]
+            entry = _send_idem.get(cache_key)
+            if entry is None:
+                _send_idem[cache_key] = {
+                    "state": "pending", "message_hash": msg_hash,
+                    "expires_at": now + SEND_IDEMPOTENCY_TTL_S}
+                break
+            if entry.get("message_hash") != msg_hash:
+                raise HTTPException(
+                    status_code=409,
+                    detail="idempotency_key already used with "
+                           "a different message")
+            if entry.get("state") == "done":
+                return JSONResponse(dict(entry["body"]),
+                                    status_code=entry["status"])
+            # 第一条还在发: 等它完成, 不重复发。
+            remaining = deadline - now
+            if remaining <= 0:
+                raise HTTPException(
+                    status_code=409,
+                    detail="idempotent request still in progress")
+            _send_idem_cond.wait(timeout=min(remaining, 5.0))
+    try:
+        status, out = _do_send(worker, message, body)
+    except Exception:
+        with _send_idem_cond:
+            _send_idem.pop(cache_key, None)
+            _send_idem_cond.notify_all()
+        raise
+    with _send_idem_cond:
+        _send_idem[cache_key] = {
+            "state": "done", "message_hash": msg_hash,
+            "expires_at": time.time() + SEND_IDEMPOTENCY_TTL_S,
+            "status": status, "body": dict(out)}
+        _send_idem_cond.notify_all()
+    return JSONResponse(out, status_code=status)
+
+
+@app.post("/wake")
+def wake(body: dict, authorization: str | None = Header(default=None)):
+    """只唤醒某技师的云端 VM，不发可见消息。领队自动唤醒用：
+    任务 pending 一段时间没回单时唤醒，让该技师 VM 上常驻的回单/
+    上传脚本把积压的回单和文件推上来（VM 闲置休眠时这些脚本停了，
+    回单/文件积在队列里）。不动账本、不计派单、不登记在途、
+    不碰对话内容。冻结名单中的技师拒绝唤醒。"""
+    _check_auth(authorization)
+    worker = str(body.get("worker", "")).strip()
+    if worker not in get_workers():
+        raise HTTPException(status_code=400,
+                            detail="worker not in workers config")
+    out = MANAGER.wake_account(worker)
     if out.get("ok"):
-        _mark_task_sent(worker)  # 派单成功, 该技师在途 +1 (后台算"工作中")
-        return JSONResponse({"ok": True, "verified": out.get("verified", False),
-                             "worker": worker,
+        return JSONResponse({"ok": True, "worker": worker,
                              "label": get_workers()[worker]["label"],
+                             "wake_ok": out.get("wake_ok", False),
+                             "wake_requested": out.get("wake_requested", False),
+                             "status": out.get("status"),
                              "detail": out.get("detail", ""),
-                             "elapsed_s": out.get("elapsed_s")})
-    err = out.get("error", "send_failed")
-    status = 502 if err in ("session_expired", "send_failed",
-                            "browser_restart_failed", "proxy_failed") else 503
-    if err == "not_in_main_chat":
-        status = 502
-    return JSONResponse({"ok": False, "verified": False, "worker": worker,
-                         "label": get_workers()[worker]["label"], "error": err,
-                         "detail": out.get("detail", "")},
+                             "ms": out.get("ms")})
+    err = out.get("error", "wake_failed")
+    status = 502 if err in ("session_expired", "wake_failed",
+                            "proxy_failed", "session_unavailable") else 503
+    if err == "rate_limited":
+        status = 429
+    elif err == "worker_frozen":
+        status = 403
+    return JSONResponse({"ok": False, "worker": worker,
+                         "label": get_workers()[worker]["label"],
+                         "error": err, "detail": out.get("detail", ""),
+                         "ms": out.get("ms")},
                         status_code=status)
 
 
@@ -2294,7 +3895,45 @@ except Exception as e:  # noqa: BLE001
     log.error("admin backend failed to register: %s", e)
 
 
+# --- 公网 app (双监听隔离) ---
+# public_app 只含白名单 13 条 API + 瘦身 health, handler 与内网
+# app 共用同一批函数/状态 (路由对象直接复用); /admin、/config、
+# /debug、根路径、文档等一律不在公网路由表里, 再叠加公网守卫
+# 中间件 (方法+raw_path 精确匹配, 白名单外统一 404)。
+# startup/shutdown 只注册在内网 app, 公网 app 不触发 (见 __main__
+# 里 public server lifespan="off")。
+public_app = FastAPI(title="pmo-owner-dispatch-public", version="2.4",
+                     docs_url=None, redoc_url=None, openapi_url=None)
+for _route in list(app.routes):
+    _path = getattr(_route, "path", None)
+    _methods = getattr(_route, "methods", None) or set()
+    if (_path == _PUBLIC_FILES_ROUTE[1]
+            and _PUBLIC_FILES_ROUTE[0] in _methods) or any(
+                (m, _path) in PUBLIC_ROUTES for m in _methods):
+        public_app.router.routes.append(_route)
+public_app.add_middleware(_HardeningMiddleware)
+# 后加的中间件在最外层: 守卫先判白名单, 再进限流/body 上限。
+public_app.add_middleware(_PublicGuardMiddleware)
+
+
 if __name__ == "__main__":
+    import asyncio
+
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="info")
+    async def _serve():
+        servers = [uvicorn.Server(uvicorn.Config(
+            app, host="0.0.0.0", port=PORT, log_level="info"))]
+        if PUBLIC_API_PORT:
+            if PUBLIC_API_PORT == PORT:
+                raise SystemExit(
+                    "PMO_PUBLIC_API_PORT must differ from PMO_SEND_PORT "
+                    "(or be 0 to disable the public listener)")
+            servers.append(uvicorn.Server(uvicorn.Config(
+                public_app, host="0.0.0.0", port=PUBLIC_API_PORT,
+                log_level="info", lifespan="off")))
+            log.info("public API listener on port %d (whitelist only)",
+                     PUBLIC_API_PORT)
+        await asyncio.gather(*(srv.serve() for srv in servers))
+
+    asyncio.run(_serve())

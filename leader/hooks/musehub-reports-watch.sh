@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
-# musehub 推回单探测 hook（推模式）：musehub /reports 有工人新回单才唤醒。
-# 回单唯一通道是工人 POST /report（常驻脚本自动推）；对话回复不作回单。
-# 只读探测：check_reports_peek.py 只 GET /reports?peek=1 并对照 reports_seen.json，
-# 不改账本、不取文件；唤醒后领队在主对话里按 code 对账、结账本、取文件、发用户
-#（中控台同步由另外的 hook 做，不挡通知）。
+# 推回单探测 hook：musehub /reports 有技师新回单才唤醒领队。
+# 只读探测：check_reports_peek.py 只 GET /reports?peek=1 并对照
+# reports_seen.json，不改账本、不取文件；唤醒后领队按 prompt 处理。
+# __PMO_DIR__ 由 install.py 安装时替换为领队实际目录。
 set -euo pipefail
 source "$HATCH_HOOK_RUNTIME"
 
-out="$(python3 "$HOME/workspace/musehub/check_reports_peek.py" 2>/tmp/musehub-reports-watch-err.txt)" || {
+out="$(python3 "__PMO_DIR__/check_reports_peek.py" 2>/tmp/musehub-reports-watch-err.txt)" || {
   log "observation" "{\"reports\":\"fetch failed\"}"
   silent "reports check failed, will retry next poll"
   exit 0

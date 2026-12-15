@@ -1,91 +1,125 @@
 #!/usr/bin/env python3
-"""musehub 推回单探测器（只读）。配合 musehub POST /report + GET /reports
-（推模式：工人干完活自己推回单回来，替代盯对话收回单）。
+"""推回单探测器（只读）。
 
-定时 GET musehub GET /reports?peek=1（端口 18611，认证用领队已有的
-PMO_SEND_KEY，即 ~/workspace/musehub/owner-dispatch/service-key.txt 那个，
-Authorization: <redacted>
-/reports 返回 {"reports": [{"worker","code","result","file","at","id"}]}，
-服务端已去重（id = sha256(worker + code + result)[:16]）。
+定时 GET {musehub_url}/reports?peek=1：peek 只看不排空，回单留在队列里，
+等领队唤醒后用不带 peek 的 GET /reports 取走处理。探测若排空队列，
+领队再取就没了，连推两条时前一条会永久丢失——所以这里必须带 peek。
 
-**关键：必须用 ?peek=1（只读不排空）。** 默认 GET /reports 会排空队列，
-探测轮询会把回单取走丢掉（本脚本只打印 id/worker/code/at），领队再取
-就没了；同一工人连推两条时前一条永久丢失。peek 只看不取，回单留
-在队列里，等领队唤醒后用不带 peek 的 GET /reports 取走处理。
+配置（与本脚本同目录，bootstrap 注入，包内不写死任何地址/密钥）：
+  config.json   {"musehub_url": "https://...", "access_mode": "direct", ...}
+  send-key.txt  send key，权限 600
+只走 direct 公网 HTTPS 地址；VM 出公网走环境出口代理
+（HTTPS_PROXY 等），旧 config 里的 proxy 字段忽略。
 
-本脚本只做只读探测：对照 ~/workspace/musehub/reports_seen.json（已处理的
-report id 清单，由领队在主对话里处理完回单后用 ledger.py seen 登记
-——与 replies_seen.json 分开记），把未见过的 report 逐行打印为 JSON：
-{"id","worker","code","at"}。
-不改账本、不取文件、不写水位。唤醒后领队在主对话里做：GET /reports
-（不带 peek，排空）取回单 -> 按 code 匹配领队单号 -> ledger.py done
-结账本 -> 取文件 -> 发用户 -> 推中控台 -> ledger.py seen 登记 report id。
+输出：未见过的新回单逐行 JSON {"id","worker","code","at"}，按时间排序。
+无新回单无输出；取数失败 exit 1（调用方记日志、保持 silent，下轮重试）。
+不改账本、不取文件。
 
-无新回单时无输出；取数失败时 exit 1（调用方记日志、保持 silent，下轮重试）。
+去重/节流：对照 reports_seen.json（领队处理完用 ledger.py seen-report
+登记）；另记 reports_woken.json {id: 唤醒时间戳}，唤醒过的 id 在 TTL
+（默认 600 秒）内不重复输出，TTL 过后仍未进 seen 才再唤醒（防处理
+的 run 死了没人管）。
 
-**去重/节流（防重复唤醒堆积）：**
-只对照 reports_seen.json 不够——领队处理完才登记 seen，处理耗时
-几分钟时，5 秒一次的轮询会把同一条未见回单反复唤醒。本脚本另记一份
-reports_woken.json（{report_id: 唤醒时间戳}）：唤醒过一次的 id，
-在 TTL 内不再重复输出；TTL 过后仍未进 seen 才再次唤醒（防唤醒的
-run 死了没处理）。TTL 默认 600 秒（10 分钟）。
+系统新手引导「小贴士」过滤：只认引导话术本身；带文件字段、或文本含
+交付关键词时永不过滤，避免误伤真回单。命中的不输出、不唤醒，但仍留
+在队列里，排空真回单时一并登记 seen。
 """
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 import urllib.request
 
-HOME = os.path.expanduser("~")
-LEADER_DIR = os.path.join(HOME, "workspace", "musehub")
-SEEN_PATH = os.path.join(LEADER_DIR, "reports_seen.json")
-WOKEN_PATH = os.path.join(LEADER_DIR, "reports_woken.json")
-KEY_PATH = os.path.join(LEADER_DIR, "owner-dispatch", "service-key.txt")
-# musehub 地址：改成你自己 NAS 的 tailnet 地址 + 端口 18611。
-# 也可以用环境变量 MUSEHUB_URL 覆盖（不改代码）。
-MUSEHUB = os.environ.get("MUSEHUB_URL", "http://__YOUR_NAS_TAILNET__:18611")
-
-# 已唤醒未结单的 id，超过这个时间仍未进 seen 就再次唤醒（兜底重唤）。
-# 领队正常几分钟内处理完并登记 seen；10 分钟是给 run 排队/处理留的余量。
+PMO_DIR = os.environ.get("PMO_DIR") or os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(PMO_DIR, "config.json")
+KEY_PATH = os.path.join(PMO_DIR, "send-key.txt")
+SEEN_PATH = os.path.join(PMO_DIR, "reports_seen.json")
+WOKEN_PATH = os.path.join(PMO_DIR, "reports_woken.json")
 WOKEN_TTL_SECS = 600
 
+_TIP_PATTERNS = [
+    re.compile(r"(小贴士|小技巧|提示)\s*3"),
+    re.compile(r"我有自己的电脑.*(使用网站|用网站|上网站)"),
+    re.compile(r"我(也)?(能|可以)直接上网站替你办事"),
+    re.compile(r"我不只(会|能)搜网站[，,].*直接用网站"),
+    re.compile(r"想(看看|让)我的浏览器"),
+    re.compile(r"想让我的浏览器干点活"),
+    # 小贴士 4 只认 Ideas + Feed 的明确新手引导组合，不泛化。
+    re.compile(r"(小贴士|小技巧|提示)\s*4\s*[:：]\s*逛逛\s*Ideas\s*和\s*Feed", re.I),
+    re.compile(r"(?:去)?逛逛[\s\S]{0,40}Ideas[\s\S]{0,40}Feed", re.I),
+    re.compile(
+        r"Ideas\s*标签页[\s\S]{0,80}"
+        r"(?:自定义提示词[\s\S]{0,30}Feed|Feed[\s\S]{0,30}自定义提示词)",
+        re.I,
+    ),
+    re.compile(
+        r"自定义提示词[\s\S]{0,40}Feed[\s\S]{0,80}"
+        r"(?:去逛逛|逛逛|Ideas\s*标签页)",
+        re.I,
+    ),
+]
+_DELIVERY = re.compile(
+    r"已传完|传到 NAS|文件[:：]|回单|\.mp4|\.md|\.jpg|\.png|\.zip|\.mp3|\.srt"
+)
 
-def _tunnel_proxy():
-    """隧道代理：从 HTTPS_PROXY 环境变量取代理地址，端口 3130。
-    领队 VM 经这个代理才能连到 NAS 的 tailnet 地址；你的代理端口如果
-    不是 3130，改这里。"""
-    https_proxy = os.environ.get("HTTPS_PROXY", "")
-    rest = https_proxy.split("://", 1)[-1]
-    hostport = rest.split("@", 1)[-1]
-    host = hostport.split(":", 1)[0] if hostport else ""
-    return f"http://{host or 'hatch-egress-proxy'}:3130"
+
+def is_system_tip(report):
+    if not isinstance(report, dict) or report.get("file"):
+        return False
+    text = str(report.get("result", "") or "")
+    if not text or _DELIVERY.search(text):
+        return False
+    return any(p.search(text) for p in _TIP_PATTERNS)
+
+
+def load_config():
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            cfg = json.load(f)
+        return cfg if isinstance(cfg, dict) else {}
+    except (FileNotFoundError, ValueError):
+        return {}
+
+
+def _env_proxy():
+    for name in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy",
+                 "ALL_PROXY", "all_proxy"):
+        value = os.environ.get(name)
+        if value:
+            return value
+    return ""
+
+
+def _effective_proxy(proxy=""):
+    # 只走 direct 公网地址: 旧 config/参数里的隧道代理一律忽略;
+    # Muse VM 出公网走环境出口代理 (HTTPS_PROXY 等)。
+    return _env_proxy()
+
+
+def make_opener(cfg):
+    proxy = _effective_proxy()
+    if proxy:
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def _report_id(r):
     if r.get("id"):
         return str(r["id"])
-    # 服务端未给 id 时的兜底：worker + code + result 的哈希（稳定、可复现）。
     raw = "|".join([str(r.get("worker", "")), str(r.get("code", "")),
                     str(r.get("result", ""))])
     return "hash-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
-def _load_json_dict(path):
+def _load_json(path, default):
     try:
         with open(path, encoding="utf-8") as f:
-            d = json.load(f)
-        return d if isinstance(d, dict) else {}
+            return json.load(f)
     except (FileNotFoundError, ValueError):
-        return {}
-
-
-def _load_seen():
-    try:
-        with open(SEEN_PATH, encoding="utf-8") as f:
-            return set(json.load(f))
-    except (FileNotFoundError, ValueError):
-        return set()
+        return default
 
 
 def _atomic_write_json(path, obj):
@@ -97,66 +131,55 @@ def _atomic_write_json(path, obj):
 
 
 def main():
+    cfg = load_config()
+    base = (cfg.get("musehub_url") or "").rstrip("/")
+    if not base:
+        print("config.json 缺 musehub_url（先跑 install.py bootstrap）", file=sys.stderr)
+        return 1
     try:
         with open(KEY_PATH, encoding="utf-8") as f:
             key = f.read().strip()
         if not key:
-            raise ValueError("service-key.txt 为空")
+            raise ValueError("send-key.txt 为空")
     except Exception as e:
-        print(f"cannot read PMO_SEND_KEY: {e}", file=sys.stderr)
+        print(f"cannot read send key: {e}", file=sys.stderr)
         return 1
-    seen = _load_seen()
+    seen_raw = _load_json(SEEN_PATH, [])
+    seen = set(seen_raw) if isinstance(seen_raw, list) else set()
     now = time.time()
-    # 已唤醒表：{report_id: woken_at_epoch}。去掉已过期（超 TTL）和已进 seen 的，
-    # 剩下的在本轮内不再重复唤醒。
-    woken = _load_json_dict(WOKEN_PATH)
-    woken = {rid: ts for rid, ts in woken.items()
-             if isinstance(ts, (int, float))
-             and rid not in seen
+    woken_raw = _load_json(WOKEN_PATH, {})
+    woken = {rid: ts for rid, ts in (woken_raw.items() if isinstance(woken_raw, dict) else [])
+             if isinstance(ts, (int, float)) and rid not in seen
              and now - float(ts) < WOKEN_TTL_SECS}
-    proxy = _tunnel_proxy()
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
-    # ?peek=1 只读不排空：探测不能把队列取走，否则回单丢失。
-    req = urllib.request.Request(MUSEHUB + "/reports?peek=1")
+    opener = make_opener(cfg)
+    req = urllib.request.Request(base + "/reports?peek=1")
     req.add_header("Authorization", "Bearer " + key)
-    last_err = None
-    data = None
+    data, last_err = None, None
     for _ in range(3):
         try:
             with opener.open(req, timeout=20) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             break
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             last_err = e
             time.sleep(2)
     if data is None:
         print(f"musehub /reports unreachable: {last_err}", file=sys.stderr)
         return 1
-    reports = data.get("reports", []) or []
     new = []
-    for r in reports:
+    for r in data.get("reports", []) or []:
         rid = _report_id(r)
-        # 已处理（seen）或已唤醒未过期（woken）都不再输出，杜绝重复唤醒。
-        if rid in seen or rid in woken:
+        if rid in seen or rid in woken or is_system_tip(r):
             continue
         new.append({"id": rid, "worker": r.get("worker", "?"),
                     "code": r.get("code", ""), "at": r.get("at", "")})
-    # 按时间先后输出，领队按顺序处理。
     new.sort(key=lambda x: x.get("at") or "")
     if new:
-        # 记下这次唤醒过的 id：下轮轮询在 TTL 内不再重复唤醒。
-        # 若领队处理完登记 seen，下次清理时这条就从 woken 里去掉；
-        # 若唤醒的 run 死了没处理，TTL 过后自动再次唤醒（兜底）。
         for item in new:
             woken[item["id"]] = now
         _atomic_write_json(WOKEN_PATH, woken)
-    else:
-        # 没新回单，但 woken 里可能有已过期/已进 seen 的脏项，顺手清理掉
-        #（只有确实变了才写文件，避免每轮空写）。
-        before = _load_json_dict(WOKEN_PATH)
-        if before != woken:
-            _atomic_write_json(WOKEN_PATH, woken)
+    elif woken != woken_raw:
+        _atomic_write_json(WOKEN_PATH, woken)
     for item in new:
         print(json.dumps(item, ensure_ascii=False))
     return 0

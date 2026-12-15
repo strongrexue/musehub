@@ -13,3 +13,7 @@ send-stats.json
 replies-state.json
 proxy-test-state.json
 .DS_Store
+leader.json
+leader-tokens.json
+profiles/
+reports*.json
