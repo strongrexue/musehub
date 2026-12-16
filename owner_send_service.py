@@ -75,7 +75,8 @@
                代理不可用不回退直连。传了 worker 时结果存进
                proxy-test-state.json (GET /config/workers 的 proxy_test 用)。
   GET  /reports 领队取工人推回的回单 (与 /replies 同款语义:
-               默认排空, ?peek=1 只读不排空)
+               默认排空, ?peek=1 只读不排空,
+               ?archive=1 只读返回已排空归档供恢复丢失的响应)
                Header: Authorization: Bearer <PMO_SEND_KEY>
                返回 {"reports": [{"worker", "code", "result", "file",
                                   "at", "id"}]}
@@ -1193,6 +1194,7 @@ REPORTS_STATE_FILE = os.environ.get("PMO_REPORTS_STATE_FILE",
                                     "/svcdata/reports-state.json")
 REPORTS_QUEUE_MAX = 200      # 未取走的回单队列上限 (超了丢最旧的)
 REPORTS_SEEN_MAX = 300       # 已见 id 保留数 (去重用)
+REPORTS_ARCHIVE_MAX = 200    # 已排空回单归档上限 (环形, 超了丢最旧的)
 REPORTS_MAX_CODE = 200       # 回单 code 参考值长度上限
 REPORTS_MAX_RESULT = 4000    # result 文本上限
 
@@ -2311,6 +2313,11 @@ class ReportStore:
     与 ReplyWatcher 的队列同款语义: peek 只读不排空, drain 取走清空;
     id = sha256(worker label + code + result)[:16] 去重; 队列与已见 id
     持久化到 REPORTS_STATE_FILE, 重启不丢、不重发。
+    drain 取走的回单同时进 archive 环形归档 (上限
+    REPORTS_ARCHIVE_MAX, 按 id 去重, 一并持久化): drain 先清队列
+    落盘再返回响应, 响应在路上丢了 (2026-12-16 2号技师回单实测)
+    正文就永久没了且 seen 挡住同文重推; 有归档后领队可用
+    GET /reports?archive=1 只读取回正文恢复。
     注意: code 现在只是通用参考值 (过渡期固定"回复"), 不再是匹配键,
     去重键仍是 (worker, code, result)。小口子: 同一技师两条回单
     文字完全相同时会并成一条 (实际回单基本都带任务内容, 撞上概率很低)。
@@ -2322,6 +2329,7 @@ class ReportStore:
         self._state_lock = threading.Lock()
         self.queue = []
         self.seen = set()
+        self.archive = []
         self._load_state()
 
     def _load_state(self):
@@ -2333,12 +2341,19 @@ class ReportStore:
         with self._lock:
             self.queue = [q for q in st.get("queue", []) if isinstance(q, dict)]
             self.seen = set(sorted(st.get("seen", []))[-REPORTS_SEEN_MAX:])
+            # 旧 state 文件无 archive 字段: 缺省空归档, 兼容加载。
+            arch = [a for a in st.get("archive", []) if isinstance(a, dict)]
+            deduped = {}
+            for a in arch:
+                deduped[a.get("id")] = a
+            self.archive = list(deduped.values())[-REPORTS_ARCHIVE_MAX:]
 
     def _save_state(self):
         with self._state_lock:
             with self._lock:
                 st = {"queue": list(self.queue),
-                      "seen": sorted(self.seen)[-REPORTS_SEEN_MAX:]}
+                      "seen": sorted(self.seen)[-REPORTS_SEEN_MAX:],
+                      "archive": list(self.archive)[-REPORTS_ARCHIVE_MAX:]}
             tmp = REPORTS_STATE_FILE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(st, f, ensure_ascii=False)
@@ -2368,18 +2383,32 @@ class ReportStore:
         return rid, True
 
     def drain(self):
-        """GET /reports 取走全部新回单 (取完清空, 已持久化)。"""
+        """GET /reports 取走全部新回单 (取完清空, 已持久化)。
+        取走的回单同时进 archive 归档 (按 id 去重, 环形截断),
+        与清空后的队列在同一次落盘里持久化: 即使响应在路上丢了,
+        正文也能从归档取回。"""
         with self._lock:
             out = list(self.queue)
             self.queue = []
+            if out:
+                ids = {a.get("id") for a in out}
+                self.archive = [a for a in self.archive
+                                if a.get("id") not in ids] + out
+                self.archive = self.archive[-REPORTS_ARCHIVE_MAX:]
         if out:
             self._save_state()
         return out
 
     def peek(self):
-        """只读看一眼队列, 不排空 (供探测器用)。"""
+        """只读看一眼队列, 不排空 (供探测器用)。不进归档。"""
         with self._lock:
             return list(self.queue)
+
+    def archived(self):
+        """只读返回已排空回单归档, 不排空队列、不改状态
+        (供 GET /reports?archive=1 恢复丢失的 drain 响应)。"""
+        with self._lock:
+            return list(self.archive)
 
     def queued_count(self):
         with self._lock:
@@ -4155,12 +4184,20 @@ def report(body: dict, request: Request,
 
 @app.get("/reports")
 def reports(authorization: str | None = Header(default=None),
-            peek: bool = False):
+            peek: bool = False, archive: bool = False):
     """领队取工人推回的回单。默认排空队列 (领队处理时取走);
     ?peek=1 只读不排空, 供探测器轮询用 (与 /replies 同款语义,
-    否则探测会把回单取走, 领队再取就没了)。"""
+    否则探测会把回单取走, 领队再取就没了)。
+    ?archive=1 只读返回已排空回单归档 (不排空、不改状态),
+    供 drain 响应在路上丢失时取回正文恢复; 与 peek 同传时
+    archive 优先。公网白名单只认方法+路径, query 参数不影响放行。"""
     _check_auth(authorization)
-    out = REPORTS.peek() if peek else REPORTS.drain()
+    if archive:
+        out = REPORTS.archived()
+    elif peek:
+        out = REPORTS.peek()
+    else:
+        out = REPORTS.drain()
     return {"reports": out}
 
 
