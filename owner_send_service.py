@@ -112,6 +112,7 @@ import subprocess
 import threading
 import time
 import urllib.request
+import uuid
 import zipfile
 from collections import deque
 from datetime import datetime, timedelta, timezone
@@ -1664,6 +1665,57 @@ class BrowserManager:
         finally:
             self.lock.release()
 
+    # ---------- 对话附件下载 (100MB 以内默认通道) ----------
+    def fetch_attachment(self, worker, filename):
+        """用技师 profile 下载其主对话里的附件到交付目录。
+        与 /send 共用串行锁；失败返回 ok=False + fallback 提示，
+        调用方改走 outbox 分片上传。"""
+        cfg = get_workers().get(worker)
+        if not cfg:
+            return {"ok": False, "error": "unknown_worker",
+                    "detail": f"worker {worker} not in workers config",
+                    "ms": 0}
+        label = cfg["label"]
+        acc = load_session_for_worker(worker, cfg)
+        if not acc:
+            return {"ok": False, "error": "session_expired",
+                    "detail": f"account not found label={label}", "ms": 0}
+        profile_dir = profile_dir_for_account(acc)
+        proxy = cfg.get("proxy")
+        dest_dir = os.path.join(DELIVERIES_DIR, label)
+        t0 = time.time()
+        acquired = self.lock.acquire(timeout=SEND_LOCK_TIMEOUT)
+        if not acquired:
+            return {"ok": False, "error": "busy",
+                    "detail": "another browser task in progress",
+                    "fallback": "upload",
+                    "ms": round((time.time() - t0) * 1000)}
+        try:
+            out = self.sender.fetch_attachment(
+                profile_dir, proxy, filename, dest_dir,
+                account_id=acc.get("id"))
+        except MuseAuthError as e:
+            return {"ok": False, "error": "session_expired",
+                    "detail": f"登录已失效: {e}"[:300],
+                    "fallback": "upload",
+                    "ms": round((time.time() - t0) * 1000)}
+        except MuseProxyError as e:
+            return {"ok": False, "error": "proxy_failed",
+                    "detail": f"代理失败: {e}"[:300],
+                    "fallback": "upload",
+                    "ms": round((time.time() - t0) * 1000)}
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": "fetch_failed",
+                    "detail": f"{type(e).__name__}: {e}"[:300],
+                    "fallback": "upload",
+                    "ms": round((time.time() - t0) * 1000)}
+        finally:
+            self.lock.release()
+        out["worker"] = worker
+        out["label"] = label
+        out["filename"] = filename
+        return out
+
     # ---------- 自动唤醒 (只唤醒 VM，不发消息) ----------
     def wake_account(self, worker):
         """唤醒某技师的云端工作区 VM，不发可见消息、不开对话页、
@@ -2681,6 +2733,8 @@ class _HardeningMiddleware:
 # 不泄露内网路由存在与否。
 PUBLIC_ROUTES = {
     ("POST", "/send"),
+    ("POST", "/fetch-attachment"),
+    ("GET", "/fetch-attachment-status"),
     ("POST", "/wake"),
     ("GET", "/reports"),
     ("POST", "/report"),
@@ -4366,6 +4420,58 @@ def send(body: dict, authorization: str | None = Header(default=None)):
             "status": status, "body": dict(out)}
         _send_idem_cond.notify_all()
     return JSONResponse(out, status_code=status)
+
+
+@app.post("/fetch-attachment")
+def fetch_attachment(body: dict,
+                     authorization: str | None = Header(default=None)):
+    """领队下载技师主对话附件: {worker, filename, expect_size?,
+    expect_sha256?}。100MB 以内默认通道；失败返回 fallback=upload，
+    领队改让技师走 outbox 分片。send key 鉴权。"""
+    _check_auth(authorization)
+    worker = str(body.get("worker", "")).strip()
+    if worker not in get_workers():
+        raise HTTPException(status_code=400,
+                            detail="worker not in workers config")
+    filename = _safe_filename(body.get("filename", ""))
+    if not filename:
+        raise HTTPException(status_code=400, detail="bad filename")
+    # 异步任务: 浏览器下载常超 Lucky 网关超时, 同步等会 504。
+    job_id = uuid.uuid4().hex[:16]
+    expect_size = body.get("expect_size")
+    expect_sha = str(body.get("expect_sha256") or "").strip().lower()
+    with _fetch_jobs_lock:
+        _fetch_jobs[job_id] = {"state": "running", "worker": worker,
+                               "filename": filename, "started_at": time.time()}
+    def _run():
+        out = MANAGER.fetch_attachment(worker, filename)
+        if out.get("ok") and expect_size is not None \
+                and int(expect_size) != out["size"]:
+            out = dict(out, ok=False, error="size_mismatch",
+                       detail=f"size {out['size']} != expect {expect_size}",
+                       fallback="upload")
+        if out.get("ok") and expect_sha and expect_sha != out["sha256"]:
+            out = dict(out, ok=False, error="sha_mismatch",
+                       detail="sha256 mismatch", fallback="upload")
+        with _fetch_jobs_lock:
+            _fetch_jobs[job_id] = dict(out, state="done", job_id=job_id)
+    threading.Thread(target=_run, daemon=True).start()
+    return {"ok": True, "state": "running", "job_id": job_id}
+
+
+_fetch_jobs = {}
+_fetch_jobs_lock = threading.Lock()
+
+
+@app.get("/fetch-attachment-status")
+def fetch_attachment_status(job_id: str = "",
+                            authorization: str | None = Header(default=None)):
+    _check_auth(authorization)
+    with _fetch_jobs_lock:
+        job = _fetch_jobs.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="job not found")
+    return job
 
 
 @app.post("/wake")

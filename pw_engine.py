@@ -406,6 +406,7 @@ class PlaywrightSender:
             context = pw.chromium.launch_persistent_context(
                 user_data_dir=profile_dir,
                 headless=True,
+                accept_downloads=True,
                 proxy=proxy_arg,
                 viewport=viewport,
                 args=[
@@ -927,6 +928,95 @@ class PlaywrightSender:
             if context is not None:
                 self._close(pw, context)
 
+    # ---------- 对外：下载主对话里的附件文件卡 ----------
+    def fetch_attachment(self, profile_dir: str, proxy: dict | None,
+                         filename: str, dest_dir: str,
+                         account_id: str | None = None,
+                         timeout_s: float = 600) -> dict:
+        """用技师 profile 进主对话，定位最新同名文件卡并下载到
+        dest_dir/filename。点卡先开预览时再点预览里的下载按钮。
+        返回 {ok,size,sha256,ms,detail}；失败抛 Muse*Error，
+        调用方回退 outbox 分片上传通道。不导出 cookie/session。"""
+        t0 = time.time()
+        pw = context = None
+        try:
+            pw, context = self._launch(profile_dir, proxy)
+            t_launch = time.time()
+            page = self._open_session_page(context, proxy, account_id,
+                                           self.login_wait)
+            t_open = time.time()
+            self._ensure_main_chat(page)
+            t_chat = time.time()
+            handle = None
+            deadline = time.time() + 60
+            while time.time() < deadline:
+                page.evaluate(
+                    "document.querySelectorAll("
+                    "'div[class*=hatch-chat-scrollbar]').forEach(e=>{"
+                    "e.scrollTop=e.scrollHeight})")
+                time.sleep(1.5)
+                handle = page.evaluate_handle(_FIND_ATTACHMENT_JS, filename)
+                if handle and handle.as_element():
+                    break
+                handle = None
+            if not handle:
+                raise MuseGenerationError(
+                    f"主对话里找不到附件文件卡: {filename}")
+            t_find = time.time()
+            os.makedirs(dest_dir, exist_ok=True)
+            tmp_path = os.path.join(dest_dir, filename + ".attach-tmp")
+            # 竞速：点卡可能直接下载，也可能只开预览。旧版先
+            # expect_download 干等满 30 秒超时才去点预览下载按钮，
+            # 白白固定等约 37 秒。现监听 download 事件，同时轮询
+            # 预览下载按钮，哪个先到处理哪个。
+            downloads = []
+            page.on("download", lambda d: downloads.append(d))
+            handle.as_element().click()
+            btn_clicked = False
+            click_t = time.time()
+            next_btn_t = click_t + 3
+            deadline = click_t + timeout_s
+            while time.time() < deadline and not downloads:
+                # 给直接下载与预览渲染留 6 秒；之后点预览下载按钮，
+                # 未触发则每 8 秒重试（旧版在 32 秒点一次成功）。
+                if time.time() >= next_btn_t:
+                    btn = page.evaluate_handle(_FIND_ANY_DOWNLOAD_BTN_JS)
+                    if btn and btn.as_element():
+                        btn.as_element().click()
+                        btn_clicked = True
+                    next_btn_t = time.time() + 4
+                time.sleep(0.3)
+            if not downloads:
+                raise MuseGenerationError(
+                    "点附件卡未触发下载，预览里也找不到下载按钮"
+                    if not btn_clicked else
+                    "点了预览下载按钮仍未触发下载")
+            download = downloads[0]
+            t_click = time.time()
+            download.save_as(tmp_path)
+            t_save = time.time()
+            size = os.path.getsize(tmp_path)
+            if size <= 0:
+                os.unlink(tmp_path)
+                raise MuseGenerationError("附件下载落盘为空文件")
+            sha = _sha256_file(tmp_path)
+            os.replace(tmp_path, os.path.join(dest_dir, filename))
+            seg = {"launch_s": round(t_launch - t0, 1),
+                   "open_s": round(t_open - t_launch, 1),
+                   "chat_s": round(t_chat - t_open, 1),
+                   "find_s": round(t_find - t_chat, 1),
+                   "click_s": round(t_click - t_find, 1),
+                   "download_s": round(t_save - t_click, 1)}
+            log.info("fetch_attachment %s size=%d seg=%s",
+                     filename, size, seg)
+            return {"ok": True, "size": size, "sha256": sha,
+                    "ms": round((time.time() - t0) * 1000),
+                    "segments": seg,
+                    "detail": "attachment downloaded from main chat"}
+        finally:
+            if context is not None:
+                self._close(pw, context)
+
     # ---------- 对外：只唤醒 VM，不发消息、不开页面 ----------
     def wake_account(self, profile_dir: str, proxy: dict | None,
                      account_id: str | None = None) -> dict:
@@ -976,3 +1066,80 @@ class PlaywrightSender:
         finally:
             if context is not None:
                 self._close(pw, context)
+
+# ------------------------------------------------------------------
+# 对话附件下载：技师把文件附在主对话，领队用其 profile 浏览器下载
+# ------------------------------------------------------------------
+_FIND_ATTACHMENT_JS = r"""
+(filename) => {
+  const visible = e => e.getClientRects().length > 0
+    && getComputedStyle(e).visibility !== 'hidden';
+  const dlLabel = /download|下载|save|保存/i;
+  // 1) 含文件名的卡片里找下载按钮（最新一张优先：DOM 顺序靠后）
+  const inUser = e => !!e.closest('div[class*="chat-user-bubble"]')
+    || /^You:/.test((e.innerText || '').trim());
+  const cards = Array.from(document.querySelectorAll('div,a,li,section'))
+    .filter(e => visible(e) && !inUser(e)
+      && (e.innerText || '').includes(filename)
+      && (e.innerText || '').length < 600);
+  for (let i = cards.length - 1; i >= 0; i--) {
+    const btns = Array.from(cards[i].querySelectorAll('button,[role="button"],a'));
+    const b = btns.find(x => visible(x) && dlLabel.test(
+      ((x.getAttribute('aria-label') || '') + ' ' + (x.innerText || ''))));
+    if (b) return b;
+  }
+  // 2) 本身是链接/按钮且含文件名
+  const clickables = Array.from(document.querySelectorAll('a,button,[role="button"]'))
+    .filter(e => visible(e) && ((e.innerText || '').includes(filename)
+      || (e.getAttribute('href') || '').includes(filename)
+      || (e.getAttribute('download') || '') === filename));
+  if (clickables.length) return clickables[clickables.length - 1];
+  // 3) 最小的含文件名元素（点它开预览，再找下载按钮）
+  const leaves = cards.sort((a, b) =>
+    (a.innerText || '').length - (b.innerText || '').length);
+  return leaves.length ? leaves[0] : null;
+}
+"""
+
+_FIND_DOWNLOAD_BTN_JS = r"""
+() => {
+  const visible = e => e.getClientRects().length > 0
+    && getComputedStyle(e).visibility !== 'hidden';
+  const dlLabel = /download|下载|save|保存/i;
+  const isDl = e => visible(e) && dlLabel.test(
+    ((e.getAttribute('aria-label') || '') + ' ' + (e.innerText || '')));
+  // 优先预览弹窗/浮层里的下载按钮，避免误点聊天列表里其他卡的按钮
+  const overlays = Array.from(document.querySelectorAll(
+    '[role="dialog"],[aria-modal="true"]'));
+  for (const o of overlays) {
+    const b = Array.from(
+      o.querySelectorAll('button,[role="button"],a')).find(isDl);
+    if (b) return b;
+  }
+  const btns = Array.from(document.querySelectorAll('button,[role="button"],a'))
+    .filter(e => isDl(e)
+      && !e.closest('div[class*="hatch-chat-scrollbar"]'));
+  return btns.length ? btns[btns.length - 1] : null;
+}
+"""
+
+_FIND_ANY_DOWNLOAD_BTN_JS = r"""
+() => {
+  const visible = e => e.getClientRects().length > 0
+    && getComputedStyle(e).visibility !== 'hidden';
+  const dlLabel = /download|下载|save|保存/i;
+  const btns = Array.from(document.querySelectorAll('button,[role="button"],a'))
+    .filter(e => visible(e) && dlLabel.test(
+      ((e.getAttribute('aria-label') || '') + ' ' + (e.innerText || ''))));
+  return btns.length ? btns[btns.length - 1] : null;
+}
+"""
+
+
+def _sha256_file(path):
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
