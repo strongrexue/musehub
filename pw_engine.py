@@ -1,12 +1,12 @@
 """musehub 自带浏览器引擎 (Playwright)。只够派单用。
 
-替代 muse2api 的 MuseEngine（发送链路部分）。不依赖 muse2api：
+浏览器发送引擎。
 - 每个技师一个 Chromium profile 目录（persistent context），
   登录态存在 profile 里，不再读 accounts.json。
 - 代理按技师走（workers.json 里的配置），Playwright 原生支持，
   代理失败不回退直连。
 - 发送前先 HTTP 续签会话 + 唤醒 VM（renew_session_http，
-  逻辑沿用 muse2api 的同名函数，纯 requests，不依赖浏览器）。
+  纯 requests，不依赖浏览器）。
 
 与 muse.ai 页面交互的 JS 片段（找输入框、点发送按钮、读对话状态、
 等页面就绪）沿用已验证过的写法，只把驱动层从 raw-CDP 换成 Playwright。
@@ -108,7 +108,7 @@ def _reload_if_error_page(page, st, last_reload_ts: float,
 # ------------------------------------------------------------------
 _CHAT_STATE_JS = r"""
 (() => {
-  const bodyText = document.body ? document.body.innerText : '';
+  const bodyText = document.body ? document.body.innerText: '';
   const ta = document.querySelector('textarea');
   let header = '';
   const h = document.querySelector('main h1, main [class*="title" i]');
@@ -125,7 +125,7 @@ _CHAT_STATE_JS = r"""
     // 的 innerText / outerHTML 里已不出现，第 5 轮补上 'You:'）。
     has_user_msg: bodyText.includes('User message') || bodyText.includes('You:'),
     has_asst_msg: bodyText.includes('Assistant message'),
-    textarea_empty: ta ? !(ta.value || '').trim() : null,
+    textarea_empty: ta ? !(ta.value || '').trim(): null,
     tail: bodyText.slice(-600),
   });
 })()
@@ -139,7 +139,7 @@ _CHAT_STATE_JS = r"""
 _AUTH_CHECK_JS = r"""
 (() => {
   // musehub-auth-check
-  const bodyText = document.body ? document.body.innerText : '';
+  const bodyText = document.body ? document.body.innerText: '';
   const ta = document.querySelector('textarea');
   const loginInput = document.querySelector(
     'input[placeholder*="Mobile number"], input[placeholder*="email" i]');
@@ -176,7 +176,7 @@ _WAIT_READY_JS = r"""(function(){
     if (!document.querySelector('textarea')) return 'no-ta';
     var h = document.querySelector('[data-hatch-shell-hydration-state]');
     if (h && h.getAttribute('data-hatch-shell-hydration-state') !== 'hydrated') return 'hydrating';
-    var b = document.body ? (document.body.innerText || '') : '';
+    var b = document.body ? (document.body.innerText || ''): '';
     if (b.indexOf('Connecting...') !== -1) return 'connecting';
     if (document.querySelector('textarea').disabled) return 'input-disabled';
     return 'ready';
@@ -253,7 +253,7 @@ _INSERT_TEXT_JS = (
 
 
 # ------------------------------------------------------------------
-# HTTP 会话续签 + VM 唤醒（沿用 muse2api renew_session_http 的逻辑）
+# HTTP 会话续签 + VM 唤醒
 # ------------------------------------------------------------------
 def renew_session_http(cookies: dict, expires: dict | None = None,
                        wake_vm: bool = True, proxy: dict | None = None) -> dict:
@@ -309,7 +309,7 @@ def renew_session_http(cookies: dict, expires: dict | None = None,
             status = sj.get("status")
             raise MuseSessionUnavailable(
                 f"/api/session HTTP 200 未返回 assigned 会话（status={status}）；"
-                f"工作区暂时不可解析（可能是服务端暂时的 VM 故障），"
+                f"工作区暂时不可解析（可能是服务端暂时故障），"
                 f"已保留 muse.ai 轮换下发的新 cookie",
                 cur_cookies, cur_exp, rotated)
         vm_id = sj.get("vm_id")
@@ -325,7 +325,7 @@ def renew_session_http(cookies: dict, expires: dict | None = None,
                     "connect_attempt_id": str(uuid.uuid4()),
                 }, timeout=8, allow_redirects=False, **proxy_options)
                 if proxy and rw.status_code == 407:
-                    raise MuseProxyError("账号代理认证失败 (HTTP 407)，未完成 VM 唤醒")
+                    raise MuseProxyError("账号代理认证失败 (HTTP 407)，未完成唤醒")
                 wake_requested = rw.status_code == 200
                 for c in rw.cookies:
                     if c.value:
@@ -338,7 +338,7 @@ def renew_session_http(cookies: dict, expires: dict | None = None,
                     verify = requests.get("https://muse.ai/api/session", headers=headers,
                                           timeout=12, allow_redirects=False, **proxy_options)
                     if proxy and verify.status_code == 407:
-                        raise MuseProxyError("账号代理认证失败 (HTTP 407)，未完成 VM 状态确认")
+                        raise MuseProxyError("账号代理认证失败 (HTTP 407)，未完成状态确认")
                     for c in verify.cookies:
                         if c.value:
                             cur_cookies[c.name] = c.value
@@ -357,7 +357,7 @@ def renew_session_http(cookies: dict, expires: dict | None = None,
             except requests.RequestException as exc:
                 if proxy:
                     raise MuseProxyError(
-                        f"经账号代理唤醒或确认 VM 失败 ({type(exc).__name__})；未回退直连") from None
+                        f"经账号代理唤醒或确认失败 ({type(exc).__name__})；未回退直连") from None
             except Exception:
                 pass
         return {
@@ -386,7 +386,8 @@ class PlaywrightSender:
 
     # ---------- 浏览器 ----------
     def _launch(self, profile_dir: str, proxy: dict | None,
-                viewport: dict | None = None):
+                viewport: dict | None = None, headless: bool = True,
+                env: dict | None = None, locale: str | None = None):
         """起一个带 profile 的 Chromium。返回 (playwright, context)。
         viewport 默认 1440x2400（派单一直用的尺寸，不动）；内嵌登录
         浏览器传小一点的视口（1280x860），截图小、直播不卡。"""
@@ -403,9 +404,16 @@ class PlaywrightSender:
             if proxy.get("password"):
                 proxy_arg["password"] = proxy["password"]
         try:
+            _kw = {}
+            if env:
+                _kw["env"] = env
+            if locale:
+                # 额度探针中文 locale: 官方剩余额显示精确亿数
+                # (308亿/308.25亿), 英文只给整 B (30B/31B)。
+                _kw["locale"] = locale
             context = pw.chromium.launch_persistent_context(
                 user_data_dir=profile_dir,
-                headless=True,
+                headless=headless, **_kw,
                 accept_downloads=True,
                 proxy=proxy_arg,
                 viewport=viewport,
@@ -413,6 +421,11 @@ class PlaywrightSender:
                     "--no-sandbox", "--disable-gpu",
                     "--disable-dev-shm-usage",
                     "--disable-background-networking",
+                    # 浏览器只作派单/探针通道，缓存可再生；小上限防
+                    # 多个 profile 每轮额度刷新各长几百个小文件。
+                    "--disk-cache-size=1048576",
+                    "--media-cache-size=1048576",
+                    "--v8-cache-options=off",
                     "--no-first-run", "--no-default-browser-check",
                     "--autoplay-policy=no-user-gesture-required",
                     "--window-size=%d,%d" % (viewport["width"],
@@ -785,7 +798,7 @@ class PlaywrightSender:
             return page
         try:
             body = (page.evaluate(
-                "document.body ? document.body.innerText.slice(0,1200) : ''") or "").lower()
+                "document.body ? document.body.innerText.slice(0,1200): ''") or "").lower()
         except Exception:  # noqa: BLE001
             body = ""
         raise self._diagnose_page_failure(body, proxy)
@@ -811,7 +824,7 @@ class PlaywrightSender:
             probe = message[:60]
             try:
                 tail_all = page.evaluate(
-                    "document.body ? document.body.innerText.slice(-3000) : ''") or ""
+                    "document.body ? document.body.innerText.slice(-3000): ''") or ""
             except Exception:  # noqa: BLE001
                 tail_all = ""
             appeared = probe in (st.get("tail") or "") or probe in tail_all
@@ -894,7 +907,7 @@ class PlaywrightSender:
                             "detail": ("没能进入主对话：页面显示服务报错"
                                        "（Something went wrong），已重载"
                                        f"{st.get('error_reloads') or 0} 次仍未恢复；"
-                                       "可能是服务端暂时的 VM 故障，稍后重试可能通过"),
+                                       "可能是服务端暂时故障，稍后重试可能通过"),
                             "ms": ms}
                 return {"ok": False, "error": "test_failed",
                         "detail": ("没能进入主对话：页面还在加载，"
@@ -1060,8 +1073,8 @@ class PlaywrightSender:
                     "wake_requested": bool(renewed.get("wake_requested")),
                     "status": renewed.get("status"),
                     "vm_id": renewed.get("vm_id"),
-                    "detail": ("VM 已唤醒" if wake_ok else
-                               "wake 已受理但未确认 VM 已醒"),
+                    "detail": ("已唤醒" if wake_ok else
+                               "wake 已受理但未确认已醒"),
                     "ms": round((time.time() - t0) * 1000)}
         finally:
             if context is not None:
@@ -1097,7 +1110,7 @@ _FIND_ATTACHMENT_JS = r"""
   // 3) 最小的含文件名元素（点它开预览，再找下载按钮）
   const leaves = cards.sort((a, b) =>
     (a.innerText || '').length - (b.innerText || '').length);
-  return leaves.length ? leaves[0] : null;
+  return leaves.length ? leaves[0]: null;
 }
 """
 
@@ -1119,7 +1132,7 @@ _FIND_DOWNLOAD_BTN_JS = r"""
   const btns = Array.from(document.querySelectorAll('button,[role="button"],a'))
     .filter(e => isDl(e)
       && !e.closest('div[class*="hatch-chat-scrollbar"]'));
-  return btns.length ? btns[btns.length - 1] : null;
+  return btns.length ? btns[btns.length - 1]: null;
 }
 """
 
@@ -1131,7 +1144,7 @@ _FIND_ANY_DOWNLOAD_BTN_JS = r"""
   const btns = Array.from(document.querySelectorAll('button,[role="button"],a'))
     .filter(e => visible(e) && dlLabel.test(
       ((e.getAttribute('aria-label') || '') + ' ' + (e.innerText || ''))));
-  return btns.length ? btns[btns.length - 1] : null;
+  return btns.length ? btns[btns.length - 1]: null;
 }
 """
 

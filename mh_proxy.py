@@ -1,4 +1,4 @@
-"""musehub 自带代理工具（从 muse2api 的 proxy.py 精简而来）。
+"""musehub 自带代理工具。
 
 只保留派单需要的部分：
 - normalize_server / split_proxy_url：校验、归一化代理地址（后台「节点配置」用）。

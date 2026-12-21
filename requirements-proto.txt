@@ -1,0 +1,43 @@
+# 协议侧车 (proto_sidecar.py) 专用依赖, 与服务主依赖隔离。
+# 只 import muse_cli.gateway (Noise-XX Gateway); 绝不运行 muse_cli.cli
+# (它会把 token 缓存落盘)。版本锁死试点验证过的 0.3.33, 升级须重跑
+# proto_probe 试点 + 本模块单测后再改这里。
+muse-cli==0.3.33
+
+# ---- 容器可复现方案 (建议, Dockerfile 改动由协调者决定) ----
+# 背景: 试点在容器内 /tmp/proto-venv 隔离 venv 里跑通; /tmp 不随
+# 容器重启保留, 服务内整合需要可复现的固定位置。
+#
+# 推荐: 镜像构建时建隔离 venv (与主环境依赖互不污染), 服务进程
+# 仍用主 python, 靠 PYTHONPATH 指向 venv 的 site-packages 导入
+# muse_cli (前提: venv 与主 python 同为 3.12, 与现 Dockerfile 的
+# python:3.12-slim 一致; 升 python 大版本时 venv 必须同步重建)。
+#
+#   # Dockerfile 追加 (在主 pip install 之后):
+#   COPY requirements-proto.txt /work/requirements-proto.txt
+#   RUN python -m venv /opt/proto-venv \
+#       && /opt/proto-venv/bin/pip install --no-cache-dir \
+#            -r /work/requirements-proto.txt
+#   ENV PYTHONPATH=/opt/proto-venv/lib/python3.12/site-packages
+#
+#   # proto_sidecar.py 需随业务代码 COPY 进镜像 /work (协调者整合时加)。
+#
+# 备选: 直接把 muse-cli 装进主环境 (pip install -r 本文件)。
+# 简单, 但 muse-cli 的传递依赖会与 fastapi/playwright 等主依赖
+# 混在一起, 冲突时拖垮整个 sender; 不推荐。
+#
+# 重启恢复:
+#   - 走镜像 venv 方案: 容器重启/重建镜像后 venv 自动在, 无需手工
+#     步骤; 开关仍默认关, 需显式设 MUSEHUB_PROTO_SIDECAR=1 才启用。
+#   - 若临时沿用试点 /tmp/proto-venv (不改镜像的过渡): 每次容器
+#     重启后手工重建, 并给 sender 进程加 PYTHONPATH 后重启服务:
+#       python -m venv /tmp/proto-venv
+#       /tmp/proto-venv/bin/pip install -r /work/requirements-proto.txt
+#       PYTHONPATH=/tmp/proto-venv/lib/python3.12/site-packages \
+#         (重启 sender)
+#     缺包时 proto_sidecar 自动回退浏览器通道 (import_missing),
+#     不会拖垮服务, 所以忘重建的后果只是侧车不生效。
+#
+# 验证装好 (不连真实账号): 
+#   python -c "from muse_cli.gateway import Gateway; print('ok')"
+# 注意只验证 import, 不要用真实 Cookie 在此做连通测试。

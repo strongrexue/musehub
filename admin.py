@@ -2,7 +2,7 @@
 """musehub 自带管理后台 (/admin)。
 
 容器自带的基础配置后台 (iOS Liquid Glass 风格单页 + JSON API),
-与 sender 同进程、同端口 (18611), 不另起容器、不依赖 muse2api。
+与 sender 同进程、同端口 (18611), 不另起容器、不依赖第三方中转服务。
 注册方式: owner_send_service.py 末尾 register_admin(app, globals())。
 
 分工 (与用户定好的):
@@ -22,9 +22,9 @@
   除改密/退出/status/access GET 外的 /admin/api/* 一律 403。
 - 访问模式只保留 direct 公网 HTTPS 直连 (2026-12-15 撤掉
   Tailscale 业务线, 无隧道代理)。公网地址经 owner 契约
-  get/save/effective_access 读写。直连只应经 Lucky 反代放行
+  get/save/effective_access 读写。直连只应经 反向代理 反代放行
   API 路径, 后台本身不公开。
-- sender 的 /send、/upload、/report 仍用原来的 key 鉴权, 不动;
+- sender 的派单接口仍用原来的 key 鉴权, 不动;
   后台内部调服务端功能时直接走服务端函数/服务端存的 key,
   不把 key 发给前端。
 - 代理密码在接口里只返回 has_password, 编辑时留空即保留原密码。
@@ -34,7 +34,7 @@
 - 账号 = muse.ai 登录会话，登记在 /svcdata/accounts.json（只含
   id/label/enabled/profile，不含 cookie）。登录态存在 Chromium
   profile 里（/svcdata/profiles/<profile>/），由浏览器自己持久化；
-  加账号走内嵌网页登录：NAS 上临时起浏览器，用户直接在画面里登录，
+  加账号走内嵌网页登录：服务器 上临时起浏览器，用户直接在画面里登录，
   登录态直接写进 profile，不经过粘贴 cookie。
 - 技师 = workers.json 里的一行: 名字、代理、档案字段,
   再加 account_id (关联到账号记录)。技师改名、账号改名互不影响,
@@ -59,6 +59,8 @@ import secrets
 import shutil
 import threading
 import time
+import unicodedata
+import uuid
 from datetime import datetime
 from urllib.parse import urlparse
 
@@ -66,7 +68,8 @@ from fastapi import Header, HTTPException
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from login_session import LoginBusyError, LoginSessionManager
+from login_session import (LoginBusyError, LoginSessionManager,
+                           normalize_login_proxy, preflight_login_exit)
 
 log = logging.getLogger("musehub-admin")
 
@@ -86,11 +89,46 @@ def _mask_key(k):
 
 
 def _atomic_write_json(path, obj):
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(obj, f, ensure_ascii=False)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    tmp = os.path.join(
+        parent,
+        f".{os.path.basename(path)}.{os.getpid()}."
+        f"{threading.get_ident()}.{uuid.uuid4().hex}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+# 中文标点中对路径安全的合理字符 (全角, 非分隔符/通配符)
+_SAFE_FILENAME_PUNCT = "._-、，。；：？！·…—《》〈〉「」『』【】（）％＋＠＃＆～"
+
+
+def _safe_member_filename(name, fallback="file", max_len=100):
+    """直写成员工作区的安全文件名: 保留中文/Unicode 字母数字与
+    中文标点 (如 参考视频.mp4.001 原样), 路径分隔符与危险字符
+    折成单个下划线, 去首尾点/下划线/连字符。旧正则双重转义
+    把中文全打成下划线, 故抽此共享 helper 供三处直写共用。"""
+    base = unicodedata.normalize(
+        "NFC", str(name or "")).replace("\\", "/").rsplit("/", 1)[-1]
+    out = []
+    pending_us = False
+    for ch in base:
+        if ch.isalnum() or ch in _SAFE_FILENAME_PUNCT:
+            if pending_us and out:
+                out.append("_")
+            pending_us = False
+            out.append(ch)
+        else:
+            pending_us = True
+    return "".join(out)[:max_len].strip("._-") or fallback
 
 
 def _read_json_file(path):
@@ -124,7 +162,56 @@ def _save_settings(patch):
 DEFAULT_ADMIN_USER = "admin"
 DEFAULT_ADMIN_PASS = "admin"
 ADMIN_SESSION_TTL = 30 * 24 * 3600  # 登录会话有效期 30 天（同设备记住登录，存 localStorage）
-_ADMIN_SESSIONS = {}  # token -> 登录时间戳 (只在内存里, 服务重启即失效)
+SESSIONS_FILE = os.environ.get("PMO_ADMIN_SESSIONS_FILE",
+                               "/svcdata/admin-sessions.json")
+# sha256(token) -> 登录时间戳。落盘持久（600，只存哈希不存明文）：
+# 容器重启/部署后登录不失效，原生壳后台轮询不用开页面重登
+# （owner 2026-12-17：还是要开页面通知）。
+_ADMIN_SESSIONS = {}
+_SESSIONS_LOCK = threading.Lock()
+
+
+def _session_hash(token):
+    return hashlib.sha256(str(token or "").encode()).hexdigest()
+
+
+def _persist_sessions():
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(SESSIONS_FILE)),
+                    exist_ok=True)
+        _atomic_write_json(SESSIONS_FILE, dict(_ADMIN_SESSIONS))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _load_sessions():
+    now = time.time()
+    data = _read_json_file(SESSIONS_FILE)
+    for h, ts in data.items():
+        try:
+            ts = float(ts)
+        except Exception:  # noqa: BLE001
+            continue
+        if isinstance(h, str) and len(h) == 64 \
+                and now - ts <= ADMIN_SESSION_TTL:
+            _ADMIN_SESSIONS[h] = ts
+
+
+_load_sessions()
+
+
+def _session_ts(token):
+    if not token:
+        return None
+    return _ADMIN_SESSIONS.get(_session_hash(token))
+
+
+def _drop_session(token):
+    if not token:
+        return
+    with _SESSIONS_LOCK:
+        if _ADMIN_SESSIONS.pop(_session_hash(token), None) is not None:
+            _persist_sessions()
 
 
 def _hash_password(password):
@@ -216,7 +303,12 @@ def _validate_access_config(mode, public_url):
 
 def _new_admin_session():
     token = secrets.token_hex(32)
-    _ADMIN_SESSIONS[token] = time.time()
+    with _SESSIONS_LOCK:
+        _ADMIN_SESSIONS[_session_hash(token)] = time.time()
+        while len(_ADMIN_SESSIONS) > 32:
+            oldest = min(_ADMIN_SESSIONS, key=_ADMIN_SESSIONS.get)
+            _ADMIN_SESSIONS.pop(oldest, None)
+        _persist_sessions()
     return token
 
 
@@ -236,7 +328,7 @@ def _sleep_interruptible(seconds, is_cancelled=None, slice_s=0.25):
 
 
 def _login_test_with_retry(test_account_fn, profile_dir, account_id,
-                           retry_wait_s=60, is_cancelled=None):
+                           retry_wait_s=60, is_cancelled=None, proxy=None):
     """登录收尾的测试（含一次重试）：先测一次（新账号放宽到“已登进
     应用就算有效”，见 pw_engine.test_login 的 allow_empty）；如果因
     “没能进入主对话”或页面服务报错（Something went wrong）失败，
@@ -250,7 +342,7 @@ def _login_test_with_retry(test_account_fn, profile_dir, account_id,
     if is_cancelled is not None and is_cancelled():
         return {"ok": False, "error": "cancelled",
                 "detail": "已取消登录验证"}
-    test = test_account_fn(profile_dir, account_id, None, allow_empty=True,
+    test = test_account_fn(profile_dir, account_id, proxy, allow_empty=True,
                            is_cancelled=is_cancelled)
     if test.get("error") == "cancelled":
         return test
@@ -261,7 +353,7 @@ def _login_test_with_retry(test_account_fn, profile_dir, account_id,
         if _sleep_interruptible(retry_wait_s, is_cancelled):
             return {"ok": False, "error": "cancelled",
                     "detail": "已取消登录验证"}
-        test = test_account_fn(profile_dir, account_id, None,
+        test = test_account_fn(profile_dir, account_id, proxy,
                                allow_empty=True,
                                is_cancelled=is_cancelled)
     return test
@@ -271,79 +363,55 @@ def _check_admin_session(authorization: str | None):
     """全部 /admin/api/* 接口的鉴权: Bearer session token。
     与 sender 的 key 鉴权完全分开, 后台登录不再用 PMO_SEND_KEY。"""
     now = time.time()
-    for t in [t for t, ts in _ADMIN_SESSIONS.items()
-              if now - ts > ADMIN_SESSION_TTL]:
-        _ADMIN_SESSIONS.pop(t, None)
+    expired = [h for h, ts in _ADMIN_SESSIONS.items()
+               if now - ts > ADMIN_SESSION_TTL]
+    if expired:
+        with _SESSIONS_LOCK:
+            for h in expired:
+                _ADMIN_SESSIONS.pop(h, None)
+            _persist_sessions()
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401, detail="missing bearer token")
     token = authorization[7:].strip()
-    ts = _ADMIN_SESSIONS.get(token)
+    ts = _session_ts(token)
     if ts is None or now - ts > ADMIN_SESSION_TTL:
-        _ADMIN_SESSIONS.pop(token, None)
+        _drop_session(token)
         raise HTTPException(status_code=401, detail="bad session token")
     return token
 
 
-_LEADER_CONFIG_KEYS = ("config_status", "config_detail", "package_version",
-                       "config_updated_at", "confirmed_at")
-_LEADER_CONFIG_LABELS = {"unconfigured": "未配置",
-                         "install_dispatched": "安装单已派",
-                         "configured": "已配置", "failed": "失败"}
-
-
-def _leader_config_view(d):
-    """领队配置状态视图 (与 owner get_leader_config_state 同口径):
-    存量领队没有 config_status 字段时按未配置显示, 部署上线不自动
-    发单, 等后台重派或换领队才触发。"""
-    status = (d or {}).get("config_status")
-    if status not in _LEADER_CONFIG_LABELS:
-        status = "unconfigured"
-    return {"config_status": status,
-            "config_status_label": _LEADER_CONFIG_LABELS[status],
-            "config_detail": (d or {}).get("config_detail") or "",
-            "package_version": (d or {}).get("package_version") or "",
-            "config_updated_at": (d or {}).get("config_updated_at"),
-            "confirmed_at": (d or {}).get("confirmed_at")}
-
-
 def _load_leader(list_all_accounts):
-    """领队记录 {account_id|None, label, notes, config_*}。
-    没文件时默认指到 label 为 muse 的账号 (现网主号); 没有则为空领队。"""
+    """领队记录 {account_id|None, label, notes, proxy}。
+    proxy 是领队专属代理 (重登时可改, 登录/验证/协议同出口;
+    没配 = None 直连)。没文件时默认指到 label 为 muse 的账号
+    (现网主号); 没有则为空领队。"""
     d = _read_json_file(LEADER_FILE)
     aid = d.get("account_id")
     label = d.get("label")
-    cfg = {k: d.get(k) for k in _LEADER_CONFIG_KEYS if k in d}
+    proxy = d.get("proxy") if isinstance(d.get("proxy"), dict) \
+        and d["proxy"].get("server") else None
     if isinstance(aid, str) and aid:
         return {"account_id": aid,
                 "label": label if isinstance(label, str) and label else aid,
                 "notes": d.get("notes") if isinstance(d.get("notes"), str) else "",
-                **cfg}
+                "proxy": proxy}
     if isinstance(label, str) and label:
-        return {"account_id": None, "label": label, "notes": "", **cfg}
+        return {"account_id": None, "label": label, "notes": "",
+                "proxy": proxy}
     for a in list_all_accounts():
         if a.get("label") == "muse":
-            return {"account_id": a.get("id"), "label": "muse", "notes": ""}
-    return {"account_id": None, "label": "领队", "notes": ""}
+            return {"account_id": a.get("id"), "label": "muse",
+                    "notes": "", "proxy": None}
+    return {"account_id": None, "label": "领队", "notes": "",
+            "proxy": None}
 
 
-def _save_leader(d, reset_config=False):
-    """写 leader.json。默认保留已有 config_* 状态 (改名字不洗掉配置
-    状态); reset_config=True 时状态回到未配置 (换领队/清空时用),
-    d 里显式给了 config_* 则以 d 为准。"""
-    old = _read_json_file(LEADER_FILE)
-    out = dict(d)
-    for k in _LEADER_CONFIG_KEYS:
-        if k in out:
-            continue
-        if reset_config:
-            if k == "config_status":
-                out[k] = "unconfigured"
-            elif k == "config_detail":
-                out[k] = ""
-        elif k in old:
-            out[k] = old[k]
-    _atomic_write_json(LEADER_FILE, out)
-    return out
+def _save_leader(d, reset_proxy=False):
+    """写 leader.json。默认保留已有专属代理；换领队/清空时
+    reset_proxy=True 清掉旧代理，d 显式给 proxy 则以 d 为准。"""
+    old=_read_json_file(LEADER_FILE);out=dict(d)
+    if "proxy" not in out and not reset_proxy and isinstance(old.get("proxy"),dict):out["proxy"]=old["proxy"]
+    _atomic_write_json(LEADER_FILE,out);return out
 
 
 # ------------------------------------------------------------------
@@ -363,6 +431,21 @@ def _next_worker_id(workers):
 def register_admin(app, g):
     """把管理后台挂到 sender 的 FastAPI app 上。g 是 owner 模块的 globals。"""
     get_workers = g["get_workers"]
+    # 统一账号成员层: 账号功能用 get_all_members/get_account_members,
+    # 派单仍只用 get_workers。旧测试假 g 缺失时回退。
+    get_account_members = g.get("get_account_members") or (
+        lambda include_leader=False: get_workers())
+    get_all_members = g.get("get_all_members") or (
+        lambda: get_account_members(include_leader=True))
+    get_member_config = g.get("get_member_config") or (
+        lambda wid: (get_all_members() or {}).get(str(wid)))
+    get_worker_configs = g.get("get_worker_configs") or get_workers
+    load_session_for_member = g.get("load_session_for_member")
+    _member_dispatch_fn = g.get("_member_dispatch") or g.get("_channel_dispatch")
+    _dispatch_meta_fn = g.get("_dispatch_meta") or (lambda data: {
+        k: data.get(k) for k in ("error", "status", "safe_to_fallback",
+        "safe_to_retry", "uncertain", "duplicate_suspected")
+        if isinstance(data, dict) and k in data})
     save_workers_config = g["save_workers_config"]
     _normalize_proxy = g["_normalize_proxy"]
     _normalize_profile = g["_normalize_profile"]
@@ -382,16 +465,48 @@ def register_admin(app, g):
     _save_local_accounts = g["_save_local_accounts"]
     LOCAL_ACCOUNTS_FILE = g["LOCAL_ACCOUNTS_FILE"]
     MANAGER = g["MANAGER"]
-    REPORTS = g["REPORTS"]
     _public_worker = g["_public_worker"]
-    get_in_flight = g["get_in_flight"]
-    _issue_onboard_token = g["_issue_onboard_token"]
+    get_in_flight = g.get("get_in_flight") or (lambda: {})
     MAX_MESSAGE_LEN = g.get("MAX_MESSAGE_LEN", 20000)
-    # 领队自动配置 (owner 侧实现; 缺了也不拖垮后台, 只是不自动派单)
-    _issue_leader_token = g.get("_issue_leader_token")
-    _set_leader_config_state = g.get("set_leader_config_state")
-    _leader_package_info = g.get("leader_package_info")
-    _build_leader_package = g.get("build_leader_package")
+    _project_chat_session = g.get("project_chat_session")
+    def _dedicated_proxy(login_proxy):
+        """登录代理等于全局代理时不存专属, 之后跟随全局。"""
+        try:
+            gp = __import__("global_proxy").load_global_proxy()
+        except Exception:  # noqa: BLE001
+            gp = None
+        return None if login_proxy == gp else login_proxy
+
+    def _update_account_record(account_id, patch):
+        accs = _load_accounts_file(LOCAL_ACCOUNTS_FILE)
+        hit = None
+        for acc in accs:
+            if acc.get("id") == account_id:
+                acc.update(patch)
+                hit = acc
+                break
+        if hit is not None:
+            _save_local_accounts(accs)
+        return hit
+
+    def _member_for_account(account_id):
+        for wid, cfg in (get_account_members() or {}).items():
+            if str(cfg.get("account_id") or "") == str(account_id):
+                return wid, cfg
+        return None, None
+
+    def _proxy_from_body(raw, old_proxy):
+        if raw is None:
+            return None
+        try:
+            proxy = _normalize_proxy(raw)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=f"bad proxy: {e}")
+        if isinstance(raw, dict) and raw.get("password") == "" and proxy:
+            old = old_proxy or {}
+            if old.get("password"):
+                proxy["password"] = old["password"]
+        return proxy
 
     # ---------- 访问模式 (只保留 direct 公网直连) ----------
     # 契约 (owner_send_service.py 实现): g["get_access_config"]() ->
@@ -444,343 +559,6 @@ def register_admin(app, g):
     # 旧全局上传 key 已作废 (2026-12-15): 无全局 key 入口,
     # 只认每技师专属 key (owner issue/rotate, 只存哈希)。
 
-    # ---------- 一次性入编口令 + 自动派安装单 ----------
-    # 技师入编后后台自动把安装单发过去 (脚本 + 一次性口令都带上),
-    # 技师收到自己装、自己凭口令取 key、自己测。领队/朋友不用再手动写安装单。
-    # 后台伸不进技师的 VM, 唯一通道就是发消息; 自动派单就是全自动的上限。
-    # 安装单里的脚本从文件读 (改脚本不用改代码); 发送地址和代理每次
-    # 拼单时取 effective_access() (模式在后台设置里切, 不闭包写死)。
-    WORKER_SCRIPTS_DIR = os.environ.get(
-        "PMO_WORKER_SCRIPTS_DIR", "/work/worker-scripts")
-
-    def _read_worker_script(name):
-        """读常驻脚本模板 (文件不存在返回 None, 调用方处理, 不派残单)。"""
-        p = os.path.join(WORKER_SCRIPTS_DIR, name)
-        try:
-            with open(p, encoding="utf-8") as f:
-                return f.read()
-        except Exception as e:  # noqa: BLE001
-            log.warning("worker script unreadable (%s): %s", p, e)
-            return None
-
-    def _fill_script(text, label, access=None):
-        """把脚本模板里的占位换成 direct 公网地址。脚本模板
-        PROXY 恒为空 (公网 HTTPS 直连, 出口代理走 proxy.env)。"""
-        if not text:
-            return text
-        eff = access or _effective_access()
-        out = text.replace("__WORKER_LABEL__", label)
-        if eff["url"]:
-            out = out.replace("__MUSEHUB_URL__", eff["url"])
-        return out
-
-    def _compose_install_message(label, token):
-        """拼安装单全文 (自然口吻, 带口令、三个脚本、常驻方法、自测)。
-        脚本从文件读; 读不到脚本返回 None (不派残单)。
-        常驻按 1号技师标准: 系统级 systemd + pmo-peek.sh 每 5 秒自检重装,
-        unit 原件放 ~/.musehub/; 不用 systemd user 服务或 cron。
-        口令只出现在消息里 (发给技师本人), 不记日志。"""
-        reportd = _read_worker_script("musehub-reportd.sh")
-        uploadd = _read_worker_script("musehub-uploadd.sh")
-        peek = _read_worker_script("pmo-peek.sh")
-        if not reportd or not uploadd or not peek:
-            return None
-        eff = _effective_access()
-        reportd = _fill_script(reportd, label, eff)
-        uploadd = _fill_script(uploadd, label, eff)
-        peek = _fill_script(peek, label, eff)
-        sender = eff["url"] or "https://<你的公网地址>"
-        curl_onboard = (
-            f"   curl -s -X POST \"{sender}/onboard\" -H 'Content-Type: application/json' -d '{{\"token\": \"<口令>\"}}'")
-        lines = [
-            "装两个常驻脚本，以后回单和传文件不用你手动调接口了，脚本自动推、自动传。"
-            "",
-            "1. 先凭一次性口令取上传 key（10 分钟有效、用一次作废）：",
-            f"   口令：{token}",
-            "   取 key 的命令（把 <口令> 换成上面那个口令）：",
-            curl_onboard,
-            "   把返回里的 upload_key 存到 ~/.musehub/upload-key.txt，权限 600。不要把 key 发在对话里。",
-            "2. 建目录：mkdir -p ~/.musehub/report-queue/done ~/.musehub/report-queue/failed ~/.musehub/outbox/done ~/.musehub/outbox/failed",
-            "   再把当前环境出口代理写进 ~/.musehub/proxy.env（不要打印内容），权限 600；"
-            "脚本里 PROXY 保持为空，不要手工填任何代理；脚本每次请求现读 proxy.env，凭证轮换不用重启服务：",
-            "   if [ -n \"$HTTPS_PROXY\" ]; then printf 'HTTPS_PROXY=%s\\nHTTP_PROXY=%s\\n' \"$HTTPS_PROXY\" \"${HTTP_PROXY:-$HTTPS_PROXY}\" > ~/.musehub/proxy.env; chmod 600 ~/.musehub/proxy.env; fi",
-            "",
-            "【脚本 1：常驻推回单】",
-            reportd.rstrip(),
-            "",
-            "【脚本 2：常驻传文件】",
-            uploadd.rstrip(),
-            "",
-            "【常驻】按 1号技师实测的标准装（系统级 systemd + 自检重装，不要用 user 服务或 cron）：",
-            "  这台 VM 的 /etc 是临时的，换机就清掉，装在 /etc/systemd/system/ 的 unit 会丢；家目录是持久的，换机不丢。",
-            "  所以 unit 原件和自检脚本都放家目录，靠自检每 5 秒查一次、丢了就重装、死了就拉起。",
-            "  注意：不要用 systemctl --user，这台 VM 没有 logind/dbus，--user 连不上 bus；也不要用 cron @reboot。",
-            "",
-            "  1) 把下面两个 unit 原件存到 ~/.musehub/musehub-report.service 和 ~/.musehub/musehub-upload.service：",
-            "     （把 /home/<你的家目录> 换成你自己的家目录路径；ExecStart 必须用绝对路径；Environment=HOME=家目录必须写，",
-            "      因为系统服务以 root 运行，脚本里用 $HOME 找队列和 key，不设就会找错地方。）",
-            "     musehub-report.service：",
-            "     [Unit]",
-            "     Description=musehub report pusher",
-            "     After=network-online.target",
-            "     Wants=network-online.target",
-            "     [Service]",
-            "     Type=simple",
-            "     ExecStart=/bin/bash /home/<你的家目录>/.musehub/musehub-reportd.sh",
-            "     WorkingDirectory=/home/<你的家目录>/.musehub",
-            "     Environment=HOME=/home/<你的家目录>",
-            "     EnvironmentFile=-/home/<你的家目录>/.musehub/proxy.env",
-            "     Restart=always",
-            "     RestartSec=5",
-            "     [Install]",
-            "     WantedBy=default.target",
-            "     musehub-upload.service：同上，只改两处：Description=musehub file uploader，",
-            "     ExecStart=/bin/bash /home/<你的家目录>/.musehub/musehub-uploadd.sh。",
-            "",
-            "  2) 把 unit 装到 /etc 并启动：",
-            "     cp ~/.musehub/musehub-report.service /etc/systemd/system/",
-            "     cp ~/.musehub/musehub-upload.service /etc/systemd/system/",
-            "     systemctl daemon-reload",
-            "     systemctl enable musehub-report musehub-upload",
-            "     systemctl start musehub-report musehub-upload",
-            "     systemctl status musehub-report musehub-upload   # 确认都是 active (running)",
-            "",
-            "【脚本 3：自检重装 pmo-peek.sh】",
-            peek.rstrip(),
-            "",
-            "  把它存到 ~/hooks/scripts/pmo-peek.sh，再建一个每 5 秒跑一次的 hook：",
-            "  script_path=~/hooks/scripts/pmo-peek.sh，poll_interval_secs=5，enabled=true。",
-            "  自检健康时静默、不唤醒；unit 丢了就从 ~/.musehub/ 原件重装、服务没活就拉起。",
-            "  验证自检管用：systemctl stop musehub-report，等 6 秒，systemctl status musehub-report 应该自己又 active 了。",
-            "",
-            "【以后干活的新流程】",
-            "  你在对话里回我的每句话，顺手往 ~/.musehub/report-queue/ 里写一条回单 JSON，把你说的话原样写进去，code 栏固定写“回复”就行，不用再抄暗号了。",
-            "  回话只写一句简短自然话；有文件就直接附在对话里，NAS 那边照常传，机械细节别写进回话里。",
-            "  文件单：先写回单 JSON（带 file）到队里列，再把文件 + 同名 .json 说明移到 ~/.musehub/outbox/，脚本自动传、传完再推一条“已传完”回单。",
-            "  不用再手动调 /report、/upload，也不用在对话里说“传完了”。",
-            "",
-            "【装完自测】两个脚本都启动后，写一个测试文件验证整条链路：",
-            "  echo ok > /tmp/resident-test.txt，",
-            "  写回单 JSON 到队里列（result 写“测试”，file 写 resident-test.txt；code 栏如需填就固定写“回复”），",
-            "  再把 resident-test.txt + 同名 .json 说明移到 outbox，",
-            "  等脚本传完、推了“已传完”回单，在对话里回我一声结果。",
-        ]
-        return "\n".join(lines)
-
-    # 可重试的发送失败: 新号工作区时好时坏, 主对话一时打不开
-    # (not_in_main_chat body_len=30) 过几分钟就好, 值得隔段时间再试。
-    # 代理坏/会话过期重试也没用, 直接失败。
-    _INSTALL_RETRYABLE = ("not_in_main_chat", "busy", "send_failed")
-    _INSTALL_RETRY_DELAYS = (0, 60, 180, 300)  # 秒; 每次重试换新口令
-
-    def _dispatch_install_task(wid, label):
-        """给刚入编的技师派安装单 (后台线程, 不挡 HTTP 返回)。
-        生成一次性口令、拼安装单、经 MANAGER.send 发过去。
-        新号主对话可能一时打不开 (工作区时好时坏), 失败时隔段时间
-        再试, 最多 4 次 (约 9 分钟); 每次重试换新口令。
-        返回 (token, dispatched): dispatched 只表示已触发派单,
-        实际发送结果记日志 (多次重试都失败时领队可用 send-install 重派)。
-        口令不记日志。"""
-        token = _issue_onboard_token(wid, label)
-        message = _compose_install_message(label, token)
-        if not message:
-            log.warning("install task not composed for %s: worker scripts unreadable",
-                        label)
-            return token, False
-        if len(message) > MAX_MESSAGE_LEN:
-            log.warning("install task too long for %s (%d chars)",
-                        label, len(message))
-            return token, False
-
-        def _run():
-            for attempt, wait in enumerate(_INSTALL_RETRY_DELAYS, start=1):
-                if wait:
-                    time.sleep(wait)
-                # 每次重试换新口令 (10 分钟有效), 技师凭任一
-                # 收到的口令都能取 key; 失败的尝试消息根本没发出去。
-                token_i = token if attempt == 1 else _issue_onboard_token(wid, label)
-                message_i = message if attempt == 1 else _compose_install_message(
-                    label, token_i)
-                if not message_i:
-                    log.warning("install task not composed for %s on retry %d",
-                                label, attempt)
-                    return
-                try:
-                    out = MANAGER.send(wid, message_i)
-                except Exception as e:  # noqa: BLE001
-                    log.warning("install task send error for %s (attempt %d): %s",
-                                label, attempt, e)
-                    continue
-                if out.get("ok"):
-                    log.info("install task sent to %s (verified=%s, attempt=%d)",
-                             label, out.get("verified"), attempt)
-                    return
-                err = out.get("error") or ""
-                detail = out.get("detail") or err
-                if err not in _INSTALL_RETRYABLE:
-                    log.warning("install task send failed for %s: %s (no retry)",
-                                label, detail)
-                    return
-                log.warning("install task send failed for %s (attempt %d/%d): %s",
-                            label, attempt, len(_INSTALL_RETRY_DELAYS), detail)
-            log.warning("install task send failed for %s after %d attempts",
-                        label, len(_INSTALL_RETRY_DELAYS))
-
-        threading.Thread(target=_run, daemon=True).start()
-        return token, True
-
-    # ---------- 领队自动配置: 自动派领队安装单 ----------
-    # 添加/设为领队后像技师入编一样自动派安装单。送达方式 (与领队包
-    # 约定对齐): 安装单带最小拉取指令, 领队先凭一次性口令 (header
-    # X-Leader-Code, 只校验不核销) 下载配置包 zip 并核 SHA256, 解压后
-    # 运行包内 install.py, 它再凭同一口令 POST /leader/bootstrap
-    # 兑换 send key/名册并确认。存量领队不触发 (无启动时派单)。
-    # 不含天上人间。发送 key 不进安装单文本。
-    _leader_dispatch_inflight = set()
-    _leader_dispatch_lock = threading.Lock()
-
-    def _compose_leader_install_message(label, token, pkg_sha256="",
-                                        pkg_version=""):
-        """拼领队安装单全文: 透明说明装什么、装到哪、口令怎么用、
-        装完怎么确认。无暗号、不冒充; 口令只出现在消息里, 不记日志。"""
-        eff = _effective_access()
-        sender = eff["url"] or "https://<你的公网地址>"
-        curl_pkg = (
-            f"   curl -s \"{sender}/leader/package\" -H \"X-Leader-Code: <口令>\" -o /tmp/musehub-leader-package.zip")
-        install_cmd = (
-            f"   python3 ~/workspace/pmo/leader-package-src/install.py --musehub-url {sender} --code=<口令>")
-        sha_line = (f"   配置包 SHA256 应为 {pkg_sha256}"
-                    + (f"（版本 {pkg_version}）" if pkg_version else "")
-                    + "，下载后核对，不一致就停下别装，告诉我重派。"
-                    if pkg_sha256 else
-                    "   下载后 sha256sum 核对，并与 install.py 兑换回的包信息对照。")
-        lines = [
-            "你来当领队，负责给技师派活、收回单、交付文件。先把领队配置装好，这是自动配置的安装单。",
-            "",
-            "【装什么、装到哪】",
-            "领队配置包：账本、派单规则、回单监听与超时唤醒两个 hook、取文件核对工具，装到你 workspace 的 pmo 目录。默认不装任何 dashboard 同步，不用管天上人间。",
-            "",
-            "【一次性口令】",
-            f"口令：{token}",
-            "30 分钟有效、只能兑换一次、绑定你的领队账号。发送 key 不在这条消息里，install.py 凭口令兑换时才拿到；不要把口令和 key 发回对话、写进汇报或文件。",
-            "",
-            "【第一步：拉配置包】（把 <口令> 换成上面的口令）",
-            curl_pkg,
-            sha_line,
-            "   sha256sum /tmp/musehub-leader-package.zip",
-            "   mkdir -p ~/workspace/pmo/leader-package-src && unzip -o /tmp/musehub-leader-package.zip -d ~/workspace/pmo/leader-package-src",
-            "",
-            "【第二步：运行安装器】",
-            install_cmd,
-            "它会凭口令换回配置和 send key（名册只有技师 ID 和名字），落文件、做健康检查并回传确认，后台领队状态会变成「已配置」。",
-            "",
-            "【装完】按包里 README 把两个 hook 注册启用，再读一遍装好的 dispatch-rules.md，之后派单收单都按那份规则来：派单一句短自然话、不带暗号；回单按人匹配；文件先汇报、传完再取；超时先唤醒再重派。",
-            "如果 install.py 报错，把报错原样告诉我，不要自己改配置或密钥文件，也不要把口令和 send key 发出来。口令过期也别反复试，在后台点「重派领队安装单」会发新口令（旧口令作废，以最新一条安装单为准）。",
-        ]
-        return "\n".join(lines)
-
-    def _dispatch_leader_install_task(account_id, label, force=False):
-        """给领队派安装单 (后台线程, 不挡 HTTP 返回)。
-        与技师安装单同款重试: 最多 4 次, 每次换新口令。
-        返回 {"dispatched": bool, "reason": str}。
-        状态: 触发即 install_dispatched(派送中) -> 送达仍
-        install_dispatched(等兑换确认) / 多次失败或包缺失 failed。
-        已配置且非 force 不重派; 同账号派送中不重复触发。"""
-        if not account_id:
-            return {"dispatched": False, "reason": "no_account"}
-        if _issue_leader_token is None or _set_leader_config_state is None:
-            log.warning("leader install dispatch unavailable: "
-                        "owner helpers missing")
-            return {"dispatched": False, "reason": "unavailable"}
-        leader = _load_leader(list_all_accounts)
-        if leader.get("account_id") != account_id:
-            return {"dispatched": False, "reason": "not_leader"}
-        # 存量领队可能只有账号文件里的默认指向、还没有 leader.json;
-        # 派单前先把领队记录落盘 (保留 config_* 状态), 否则状态写入
-        # 会因记录不存在被拒, 领队 bootstrap/confirm 也对不上账号。
-        _save_leader({"account_id": account_id, "label": label,
-                      "notes": leader.get("notes") or ""})
-        if not force and _leader_config_view(leader)["config_status"] \
-                == "configured":
-            return {"dispatched": False, "reason": "already_configured"}
-        pkg_sha256, pkg_version = "", ""
-        if _build_leader_package is not None:
-            try:
-                pkg = _build_leader_package()
-                pkg_sha256, pkg_version = pkg["sha256"], pkg["version"]
-            except Exception as e:  # noqa: BLE001
-                _set_leader_config_state(
-                    "failed", f"领队配置包不可用: {e}",
-                    account_id=account_id)
-                log.warning("leader install not dispatched for %s: %s",
-                            label, e)
-                return {"dispatched": False, "reason": "package_missing"}
-        with _leader_dispatch_lock:
-            if account_id in _leader_dispatch_inflight:
-                return {"dispatched": False,
-                        "reason": "already_dispatching"}
-            _leader_dispatch_inflight.add(account_id)
-        _set_leader_config_state("install_dispatched", "安装单派送中",
-                                 account_id=account_id)
-
-        def _run():
-            try:
-                for attempt, wait in enumerate(_INSTALL_RETRY_DELAYS, start=1):
-                    if wait:
-                        time.sleep(wait)
-                    # 每次重试换新口令; 旧口令签发时即作废。
-                    token = _issue_leader_token(account_id, label)
-                    message = _compose_leader_install_message(
-                        label, token, pkg_sha256, pkg_version)
-                    if len(message) > MAX_MESSAGE_LEN:
-                        log.warning("leader install task too long for %s "
-                                    "(%d chars)", label, len(message))
-                        _set_leader_config_state(
-                            "failed", "领队安装单过长, 未派送",
-                            account_id=account_id)
-                        return
-                    try:
-                        out = MANAGER.send_to_leader(account_id, label,
-                                                     message)
-                    except Exception as e:  # noqa: BLE001
-                        log.warning("leader install send error for %s "
-                                    "(attempt %d): %s", label, attempt, e)
-                        continue
-                    if out.get("ok"):
-                        _set_leader_config_state(
-                            "install_dispatched",
-                            "安装单已送达, 等领队兑换口令并确认",
-                            account_id=account_id)
-                        log.info("leader install task sent to %s "
-                                 "(verified=%s, attempt=%d)",
-                                 label, out.get("verified"), attempt)
-                        return
-                    err = out.get("error") or ""
-                    detail = out.get("detail") or err
-                    if err not in _INSTALL_RETRYABLE:
-                        _set_leader_config_state(
-                            "failed", f"安装单派送失败: {detail}",
-                            account_id=account_id)
-                        log.warning("leader install send failed for %s: %s "
-                                    "(no retry)", label, detail)
-                        return
-                    log.warning("leader install send failed for %s "
-                                "(attempt %d/%d): %s",
-                                label, attempt,
-                                len(_INSTALL_RETRY_DELAYS), detail)
-                _set_leader_config_state(
-                    "failed",
-                    f"安装单派送失败 (重试 {len(_INSTALL_RETRY_DELAYS)} 次)",
-                    account_id=account_id)
-                log.warning("leader install send failed for %s after %d "
-                            "attempts", label, len(_INSTALL_RETRY_DELAYS))
-            finally:
-                with _leader_dispatch_lock:
-                    _leader_dispatch_inflight.discard(account_id)
-
-        threading.Thread(target=_run, daemon=True).start()
-        return {"dispatched": True, "reason": "dispatched"}
-
     def _compute_status(wid, session_present):
         """技师状态自动算, 不让手动改:
         联系不上 (session 缺失) = 离线; 在途有单 = 工作中;
@@ -829,81 +607,102 @@ def register_admin(app, g):
                             "username": proxy.get("username") or "",
                             "has_password": bool(proxy.get("password"))}
         cfg = cfg or {}
-        if isinstance(cfg.get("upload_key_hash"), str) \
-                and cfg["upload_key_hash"].strip():
-            pub["upload_key_scope"] = "worker"
-            pub["upload_key_masked"] = "专属已设置"
-            pub["has_upload_key"] = True
-        elif isinstance(cfg.get("upload_key"), str) \
-                and cfg["upload_key"].strip():
-            pub["upload_key_scope"] = "worker-legacy"
-            pub["upload_key_masked"] = _mask_key(cfg["upload_key"].strip())
-            pub["has_upload_key"] = True
-        else:
-            pub["upload_key_scope"] = "none"
-            pub["upload_key_masked"] = "未设置"
-            pub["has_upload_key"] = False
+        role = "leader" if cfg.get("role") == "leader" else "member"
+        dispatch_enabled = role != "leader"
+        pub["id"] = str(wid)
+        pub["member_id"] = str(wid)
+        pub["worker_id"] = str(wid)
+        pub["role"] = role
+        pub["dispatch_enabled"] = dispatch_enabled
+        pub["capabilities"] = list(cfg.get("capabilities") or [])
+        pub["role_name"] = cfg.get("role_name") or ""
+        pub["quota_tier"] = cfg.get("quota_tier") or ""
         pub["account_id"] = cfg.get("account_id") or ""
         if session_present is None:
             presence = list_session_presence()
             p = presence.get(wid, {}) if isinstance(presence, dict) else {}
             session_present = bool(p.get("present"))
         pub["session_present"] = session_present
-        pub["status"] = _compute_status(wid, session_present)
-        pub["in_flight"] = get_in_flight().get(wid, 0)
+        pub["status"] = "待命" if session_present else "离线"
+        pub["in_flight"] = 0
         return pub
 
     def _accounts_view():
-        """账号列表 (不含 cookie): 每项带入编状态与角色。"""
+        """账号列表: 领队 + 统一成员, 无入编区分。"""
         leader = _load_leader(list_all_accounts)
         links = _worker_links()
+        members = get_account_members() or {}
+        by_account = {str(cfg.get("account_id")): (wid, cfg)
+                      for wid, cfg in members.items()
+                      if cfg.get("account_id")}
         out = []
         for a in list_all_accounts():
-            role = None
-            wid = None
-            if leader.get("account_id") and a.get("id") == leader["account_id"]:
-                role = "leader"
-            elif a.get("id") in links:
-                role = "worker"
-                wid = links[a["id"]]
-            out.append({"id": a.get("id"), "label": a.get("label"),
+            aid = a.get("id")
+            if leader.get("account_id") and aid == leader["account_id"]:
+                role, member_id = "leader", "leader"
+                wid = links.get(aid)
+            elif aid in links:
+                wid = links[aid]
+                role, member_id = "member", wid
+            else:
+                role, wid = "member", None
+                member_id = (by_account.get(str(aid), (None, {}))[0]
+                             or a.get("member_id") or aid)
+            out.append({"id": aid, "label": a.get("label"),
                         "source": a.get("source"),
                         "enabled": bool(a.get("enabled", True)),
-                        "onboarded": role is not None,
-                        "role": role, "worker_id": wid})
+                        "dispatch_enabled": role != "leader",
+                        "role": role, "member_id": member_id,
+                        "worker_id": wid})
         return out
 
     def _leader_view():
         leader = _load_leader(list_all_accounts)
         acc = _account_map().get(leader.get("account_id") or "")
-        pkg = {"available": False, "version": "", "detail": ""}
-        if _leader_package_info is not None:
-            try:
-                pkg = _leader_package_info()
-            except Exception:  # noqa: BLE001
-                pass
+        # 重登入口用: 专属代理 (密码只给 has_password) + 会话在不在
+        proxy = leader.get("proxy")
+        session_present = False
+        if acc:
+            full = next((a for a in _load_accounts_file(
+                LOCAL_ACCOUNTS_FILE)
+                if a.get("id") == acc.get("id")), None)
+            if full:
+                d = profile_dir_for_account(full)
+                try:
+                    session_present = bool(d) and os.path.isdir(d) \
+                        and bool(os.listdir(d))
+                except Exception:  # noqa: BLE001
+                    session_present = False
+        # 测代理结果与技师同规格: 只显示与当前生效出口相符的
+        _eff = __import__("global_proxy").effective_proxy(
+            dedicated=proxy)
+        _eff_server = (_eff.get("server")
+                       if isinstance(_eff, dict) else None) or "direct"
+        _ptest = _load_proxy_tests().get("leader")
+        if _ptest is not None and _ptest.get("proxy") != _eff_server:
+            _ptest = None
         return {"account_id": leader.get("account_id"),
                 "label": leader.get("label"),
                 "notes": leader.get("notes") or "",
+                "proxy": ({"server": proxy.get("server"),
+                           "username": proxy.get("username") or "",
+                           "has_password": bool(proxy.get("password"))}
+                          if isinstance(proxy, dict)
+                          and proxy.get("server") else None),
+                "proxy_test": _ptest,
+                "in_flight": 0,
+                "session_present": session_present,
                 "account": ({"id": acc.get("id"), "label": acc.get("label"),
                              "source": acc.get("source"),
                              "enabled": bool(acc.get("enabled", True))}
                             if acc else None),
                 "send_key_masked": _mask_key(get_send_key()),
-                "send_key_source": get_send_key_source(),
-                **_leader_config_view(leader),
-                "package_available": bool(pkg.get("available")),
-                "package_info_version": pkg.get("version") or "",
-                "package_detail": pkg.get("detail") or "",
-                "can_send_install": bool(acc),
-                "send_install_hint": ("" if acc else
-                    "领队未关联账号: 先点「更换领队」选已导入账号, "
-                    "或在下方用网页登录添加领队账号 (添加后自动派单), "
-                    "关联后点「重派领队安装单」即可派送")}
+                "send_key_source": get_send_key_source()}
 
     # ---------- 内嵌网页登录 (替代已删掉的 cookie 导入) ----------
-    # 一次只允许一个登录会话 (领队后台登录 / 朋友一次性链接登录，
-    # 共用这一个名额)。浏览器是 login_session.py 里临时起的
+    # 一次只允许一个自用登录会话 (owner 2026-12-16: 朋友一次性
+    # 链接与截图轮询已撤, 只留云端浏览器 noVNC 登录)。浏览器是
+    # login_session.py 里临时起的
     # Chromium (复用 pw_engine.PlaywrightSender._launch，登录用小视口
     # 1280x860，派单仍用默认 1440x2400)，按需起、用完即关，平时零开销；
     # 登录成功以 profile 里出现 hatch_sess 为准，成功后由 _login_finalize
@@ -911,98 +710,113 @@ def register_admin(app, g):
     # (和原来导入账号走同一条路，只是登录态从浏览器里直接取，
     # 不再让人粘 cookie)。验证对新账号放宽：主对话暂无历史也算登录有效
     # （allow_empty），失败且是“没能进入主对话”或服务报错时等 60 秒重试一次；
-    # 这在角色分支之前跑，纯加账号（不设身份）同样生效。朋友链接的口令
-    # 单独存一份表 (和取上传 key 用的入编口令分开)：10 分钟有效、用一次
-    # 作废；再生成新链接时旧的没用过的自动作废（朋友正用着的那条除外），
-    # 也可以在后台点“撤销未使用的链接”手动作废，不用等过期。密码框本身
-    # 是掩码显示；浏览器跑在领队 NAS 上，信任基础与派单会话相同。
-    LOGIN_TOKENS_FILE = os.environ.get(
-        "PMO_LOGIN_TOKENS_FILE", "/svcdata/login-tokens.json")
-    LOGIN_TOKEN_TTL_S = 600  # 10 分钟
-    _login_tokens_lock = threading.Lock()
-
-    def _login_token_hash(token):
-        return hashlib.sha256(str(token or "").encode("utf-8")).hexdigest()
-
-    def _load_login_tokens():
-        """读一次性登录链接表: {sha256(token): {label, role,
-        worker_label, created_at, expires_at, used}}。
-        口令明文不落盘、不记日志; 旧版明文键条目兼容读, 用一次后删
-        (见 friend_login_start)。读不到/坏了返回 {}。"""
-        try:
-            with open(LOGIN_TOKENS_FILE, encoding="utf-8") as f:
-                data = json.load(f)
-            if isinstance(data, dict):
-                return data
-        except Exception:  # noqa: BLE001
-            pass
-        return {}
-
-    def _save_login_tokens(tokens):
-        """原子写口令表 (600 权限)。"""
-        with _login_tokens_lock:
-            _atomic_write_json(LOGIN_TOKENS_FILE, tokens)
-
-    def _pending_login_tokens(tokens, now):
-        """还没用过、还没过期的一次性登录链接 [(存储键, rec)]。
-        存储键是 sha256(口令) (旧条目可能是明文键)。"""
-        return [(t, r) for t, r in tokens.items()
-                if not r.get("used") and now <= r.get("expires_at", 0)]
-
-    def _running_login_token():
-        """正绑在进行中朋友登录会话上的口令（没有返回 None）。
-        这条链接正在用，生成新链接 / 撤销时都不能作废它。"""
-        cur = _login_manager.current_full()
-        if cur is not None and cur.kind == "friend":
-            return cur.token
-        return None
-
-    def _login_token_key_matches(key, token):
-        """存储键是否对应这个口令 (哈希键或旧明文键)。"""
-        if not token:
-            return False
-        return hmac.compare_digest(str(key), _login_token_hash(token)) \
-            or hmac.compare_digest(str(key), str(token))
-
-    def _find_login_token(tokens, token):
-        """按口令找条目, 返回 (存储键, rec, 是否旧明文键)。"""
-        h = _login_token_hash(token)
-        if h in tokens:
-            return h, tokens[h], False
-        if token and token in tokens:
-            return token, tokens[token], True
-        return None, None, False
-
+    # 这在角色分支之前跑，纯加账号（不设身份）同样生效。密码框本身
+    # 是掩码显示；浏览器跑在领队 服务器 上，信任基础与派单会话相同。
     def _validate_login_form(body):
-        """领队登录 / 生成朋友链接共用的表单校验：标签、身份、技师名。
-        校验不过直接报 400；通过返回 (label, role, worker_label)。"""
+        """云端登录表单校验：备注名、身份、成员名、岗位/职责。
+        校验不过直接报 400；通过返回 (label, role, worker_label,
+        responsibilities, position)。"""
         label = str(body.get("label", "")).strip()
-        role = str(body.get("role", "worker")).strip()
+        role = str(body.get("role", "member")).strip()
         worker_label = str(body.get("worker_label", "")).strip() or label
         if not label or len(label) > 50:
             raise HTTPException(
                 status_code=400, detail="账号标签不能为空且不超过 50 字")
-        if role not in ("worker", "leader", "none"):
+        if role in ("worker", "none", "account"):
+            role = "member"
+        if role not in ("member", "leader"):
             raise HTTPException(
-                status_code=400, detail="role 必须是 worker/leader/none")
+                status_code=400, detail="role 必须是 member/leader")
         if label in {a["label"] for a in list_all_accounts()}:
             raise HTTPException(
                 status_code=400, detail=f"账号标签已存在: {label}")
-        if role == "worker":
+        if role == "member":
             if len(worker_label) > 50:
                 raise HTTPException(
                     status_code=400, detail="技师名字不超过 50 字")
             if any(c["label"] == worker_label
                    for c in get_workers().values()):
                 raise HTTPException(
-                    status_code=400, detail=f"技师名字已存在: {worker_label}")
-        return label, role, worker_label
+                    status_code=400, detail=f"成员名字已存在: {worker_label}")
+        responsibilities = str(body.get("responsibilities", "")).strip()[:200]
+        position = str(body.get("position", "")).strip()[:50]
+        return label, role, worker_label, responsibilities, position
+
+    def _relogin_finalize(session):
+        """存量重登收尾 (owner 2026-12-16): 复用原 profile 登录后
+        跑验证; 通过才保存 (可能改过的) 专属代理, 之后派单/协议
+        与登录同出口, 并触发额度/头像/历史刷新 (入编自动化同款,
+        幂等)。不过不存代理、不动账号与技师配置, 原 profile 由
+        login_session 保留不删。返回 (ok, detail, result|None)。"""
+        member_id = getattr(session, "member_id", None) or ""
+        try:
+            _login_proxy = session.resolve_proxy()
+        except Exception as e:
+            return False, ("重新登录代理配置无效，未保存；"
+                           "原 profile 已保留：" + str(e)), None
+        test = _login_test_with_retry(
+            MANAGER.test_account, session.profile_dir,
+            session.account_id,
+            is_cancelled=lambda: session.cancel_requested,
+            proxy=_login_proxy)
+        if test.get("error") == "cancelled":
+            return False, "已取消", {"cancelled": True}
+        if not test.get("ok"):
+            return False, ("重新登录验证未通过，未保存代理；"
+                           "原 profile 已保留，可再点重新登录："
+                           + test.get("detail", "")), None
+        if session.cancel_requested:
+            return False, "已取消", {"cancelled": True}
+        if member_id == "leader":
+            leader = _load_leader(list_all_accounts)
+            if leader.get("account_id") != session.account_id:
+                return False, ("领队账号已变更，重新登录结果未保存；"
+                               "原 profile 已保留"), None
+            _gp = __import__("global_proxy").load_global_proxy()
+            _save_leader({"account_id": session.account_id,
+                          "label": leader.get("label") or session.label,
+                          "notes": leader.get("notes") or "",
+                          "proxy": (leader.get("proxy")
+                                    if _login_proxy == _gp
+                                    else _login_proxy)})
+        else:
+            member_cfg = get_member_config(member_id)
+            if not member_cfg or str(member_cfg.get("account_id") or "") \
+                    != str(session.account_id):
+                return False, ("成员已不存在或账号已变更，重新登录结果未保存；"
+                               "原 profile 已保留"), None
+            dedicated = _dedicated_proxy(_login_proxy)
+            if member_cfg.get("dispatch_enabled"):
+                workers = get_workers()
+                cfg = dict(workers.get(member_id) or {})
+                if not (dedicated is None and not cfg.get("proxy")):
+                    cfg["proxy"] = dedicated
+                cfg["account_id"] = session.account_id
+                workers[member_id] = cfg
+                save_workers_config(workers)
+                _update_account_record(session.account_id,
+                                       {"member_id": member_id})
+            else:
+                _update_account_record(session.account_id, {
+                    "member_id": member_id, "proxy": dedicated})
+        refreshed = False
+        return True, ("重新登录成功，登录测试通过；代理已保存，"
+                      "登录/验证/派单同出口"
+                      + ("，已触发额度/头像/历史刷新" if refreshed
+                         else "")), {
+            "relogin": True, "member_id": member_id,
+            "account": {"id": session.account_id,
+                        "label": session.label},
+            "refresh_triggered": refreshed}
 
     def _login_finalize(session):
         """登录浏览器已完全关闭后调用 (登录会话的工作线程里)：
         跑现成的 MANAGER.test_account 验证，通过才写账号记录、入编；
         不过的不存账号 (profile 目录由 login_session 删掉)。
+        存量重登走 _relogin_finalize (复用 profile, 永不删)。
         返回 (ok, detail, result|None)。"""
+        if getattr(session, "mode", "new") == "relogin":
+            return _relogin_finalize(session)
         label, role, worker_label = (session.label, session.role,
                                      session.worker_label)
         if label in {a["label"] for a in list_all_accounts()}:
@@ -1010,7 +824,7 @@ def register_admin(app, g):
         if role == "worker" and any(
                 c["label"] == worker_label
                 for c in get_workers().values()):
-            return False, f"技师名字已存在: {worker_label}", None
+            return False, f"成员名字已存在: {worker_label}", None
         # 测试跑在角色分支之前：纯加账号（不设身份）同样走放宽测试，
         # 新账号主对话暂无历史也能保存；失败且是“没能进入主对话”或
         # 服务报错时等 60 秒重试一次（服务端暂时的 VM 故障或工作区
@@ -1018,10 +832,15 @@ def register_admin(app, g):
         # 取消一路传进去：用户在验证中点了取消，测试立刻中止，
         # 这里返回带 cancelled 标记的三元组，login_session 收到后把
         # 会话置 cancelled 并清理临时 profile、释放会话（新登录不再 409）。
+        try:
+            _login_proxy = session.resolve_proxy()
+        except Exception as e:
+            return False, "登录代理配置无效，账号未保存：" + str(e), None
         test = _login_test_with_retry(MANAGER.test_account,
                                       session.profile_dir,
                                       session.account_id,
-                                      is_cancelled=lambda: session.cancel_requested)
+                                      is_cancelled=lambda: session.cancel_requested,
+                                      proxy=_login_proxy)
         if test.get("error") == "cancelled":
             return False, "已取消", {"cancelled": True}
         if not test.get("ok"):
@@ -1033,72 +852,57 @@ def register_admin(app, g):
         ok_detail = ("已保存，登录测试通过（新账号，主对话暂无历史）"
                      if "暂无历史" in (test.get("detail") or "")
                      else "已保存，登录测试通过")
-        accs = _load_accounts_file(LOCAL_ACCOUNTS_FILE)
-        accs.append({"id": session.account_id, "label": label,
-                     "profile": session.account_id, "enabled": True})
-        _save_local_accounts(accs)
+        dedicated = _dedicated_proxy(_login_proxy)
+        member_id = session.account_id
         worker = None
-        install = None
-        if role == "worker":
+        if role == "member":
             workers = get_workers()
-            wid = _next_worker_id(workers)
-            workers[wid] = {"label": worker_label, "proxy": None,
+            member_id = _next_worker_id(workers)
+        acc_record = {"id": session.account_id, "label": label,
+                      "profile": session.account_id, "enabled": True,
+                      "member_id": member_id, "proxy": dedicated,
+                      "personality": "",
+                      "position": getattr(session, "position", ""),
+                      "responsibilities": getattr(
+                          session, "responsibilities", ""),
+                      "notes": ""}
+        accs = _load_accounts_file(LOCAL_ACCOUNTS_FILE)
+        accs.append(acc_record)
+        _save_local_accounts(accs)
+        if role == "member":
+            workers[member_id] = {"label": worker_label,
+                            "proxy": dedicated,
                             "account_id": session.account_id,
-                            "personality": "", "position": "",
-                            "responsibilities": "", "status": "待命",
-                            "notes": ""}
+                            "personality": "",
+                            "position": getattr(session, "position", ""),
+                            "responsibilities": getattr(
+                                session, "responsibilities", ""),
+                            "status": "待命", "notes": ""}
             save_workers_config(workers)
-            worker = _admin_worker(wid, workers[wid])
-            _token, dispatched = _dispatch_install_task(
-                wid, worker_label)
-            install = {"dispatched": dispatched}
+            worker = _admin_worker(member_id, workers[member_id])
         elif role == "leader":
             _save_leader({"account_id": session.account_id,
-                          "label": label, "notes": ""},
-                         reset_config=True)
-            install = _dispatch_leader_install_task(
-                session.account_id, label)
+                          "label": label, "notes": "",
+                          "proxy": dedicated},
+                         reset_proxy=True)
+            member_id = "leader"
         return True, ok_detail, {
             "account": {"id": session.account_id, "label": label,
                         "source": "musehub", "enabled": True,
-                        "onboarded": role in ("worker", "leader"),
-                        "role": role if role != "none" else None,
+                        "dispatch_enabled": role != "leader",
+                        "role": role,
+                        "member_id": member_id,
                         "worker_id": worker["id"] if worker else None},
-            "worker": worker, "install": install}
-
-    def _refund_login_token(session):
-        """浏览器起不来时退还朋友口令（同一条链接可再点一次）。
-        只在启动失败时调用；登录中途失败不退（口令已用过）。
-        旧明文条目用掉时已删, 退还时按哈希键重建, 明文不再落盘。"""
-        token = getattr(session, "token", None)
-        if not token:
-            return
-        tokens = _load_login_tokens()
-        key, rec, _legacy = _find_login_token(tokens, token)
-        if rec is not None:
-            if rec.get("used"):
-                rec["used"] = False
-                _save_login_tokens(tokens)
-            return
-        now = time.time()
-        tokens[_login_token_hash(token)] = {
-            "label": getattr(session, "label", ""),
-            "role": getattr(session, "role", "none"),
-            "worker_label": getattr(session, "worker_label", ""),
-            "created_at": now, "expires_at": now + LOGIN_TOKEN_TTL_S,
-            "used": False}
-        _save_login_tokens(tokens)
+            "worker": worker}
 
     _login_manager = LoginSessionManager(
         PROFILES_ROOT, on_logged_in=_login_finalize,
-        on_start_failed=_refund_login_token)
+        proxy_provider=lambda: __import__('global_proxy').load_global_proxy())
 
     # ---------- 页面 ----------
-    # 后台挂在根路径: 浏览器访问 http://IP:18611 直接打开后台登录页,
-    # 不用再加 /admin。GET / 按 Accept 头区分: 要 HTML 的给后台页,
-    # 要 JSON 的 (API 客户端、curl 默认) 走原来的服务信息接口,
-    # 不把现有的 / 接口弄坏。/admin 留着, 跳转到根路径, 以前记的
-    # 地址打不开的问题就没了。
+    # 后台入口直达聊天 (owner 2026-12-18): 浏览器访问根路径或
+    # /admin 都进 /admin/chats; 未登录时聊天页再跳 /?login=1 登录门,
+    # 登录成功回聊天。GET / 要 JSON 时仍走服务信息接口。
     async def _root_admin_middleware(request, call_next):
         path = request.url.path
         # 强制改默认口令: 已登录但仍是默认口令时, 除改密/退出/
@@ -1111,7 +915,7 @@ def register_admin(app, g):
                     "/admin/api/status", "/admin/api/access")):
             auth = request.headers.get("authorization", "")
             tok = auth[7:].strip() if auth.startswith("Bearer ") else ""
-            ts = _ADMIN_SESSIONS.get(tok)
+            ts = _session_ts(tok)
             if ts is not None and time.time() - ts <= ADMIN_SESSION_TTL \
                     and _must_change_password():
                 return JSONResponse(status_code=403, content={
@@ -1119,19 +923,53 @@ def register_admin(app, g):
                               "（10–64 字）再继续",
                     "must_change_password": True})
         if path == "/admin":
-            return RedirectResponse(url="/", status_code=302)
+            return RedirectResponse(url="/admin/chats", status_code=302)
         if path == "/" and request.method == "GET":
             accept = request.headers.get("accept", "")
+            if "text/html" in accept.lower() and \
+                    request.query_params.get("login") != "1":
+                return RedirectResponse(url="/admin/chats",
+                                        status_code=302)
             if "text/html" in accept.lower():
-                return HTMLResponse(ADMIN_HTML)
-        return await call_next(request)
+                from favicon_data import FAVICON_LINK, ICON_DATA_URI
+                from pwa import DESKTOP_VIEWPORT, PWA_HEAD, PWA_SCRIPT
+                return HTMLResponse(
+                    ADMIN_HTML.replace("__FAVICON_LINK__", FAVICON_LINK)
+                    .replace("__ICON_DATA_URI__", ICON_DATA_URI)
+                    .replace("__DESKTOP_VIEWPORT__", DESKTOP_VIEWPORT)
+                    .replace("__PWA_HEAD__", PWA_HEAD)
+                    .replace("__PWA_SCRIPT__", PWA_SCRIPT),
+                    headers={
+                    "Cache-Control":
+                    "no-store, no-cache, must-revalidate, max-age=0",
+                    "Pragma": "no-cache", "Expires": "0",
+                    "Clear-Site-Data": '"cache"'})
+        resp = await call_next(request)
+        # 后台页面内嵌 JS/CSS：禁止缓存旧版，避免改版后真机
+        # 还跑旧脚本（owner 2026-12-16 三个点菜单点不动）
+        if path.startswith("/admin") or path == "/":
+            resp.headers["Cache-Control"] = \
+                "no-store, no-cache, must-revalidate, max-age=0"
+            resp.headers["Pragma"] = "no-cache"
+            resp.headers["Expires"] = "0"
+            resp.headers["Clear-Site-Data"] = '"cache"'
+        return resp
 
     app.add_middleware(BaseHTTPMiddleware, dispatch=_root_admin_middleware)
 
+    from pwa import register_pwa
+    register_pwa(app)
+    try:
+        from push_service import register_push_admin
+        register_push_admin(app, {
+            "check_session": _check_admin_session})
+    except Exception as e:  # noqa: BLE001
+        log.warning("webpush admin unavailable: %s", e)
+
     @app.get("/admin", include_in_schema=False)
     def admin_page():
-        # 中间件已把 /admin 跳转到根路径, 这里只是兜底。
-        return HTMLResponse(ADMIN_HTML)
+        # /admin 直达聊天（owner 2026-12-18）。
+        return RedirectResponse(url="/admin/chats", status_code=302)
 
     # ---------- 登录 (用户名+密码, 不用发送 key 登录) ----------
     @app.post("/admin/api/login")
@@ -1151,7 +989,7 @@ def register_admin(app, g):
     @app.post("/admin/api/logout")
     def admin_logout(authorization: str | None = Header(default=None)):
         token = (authorization or "")[7:].strip() if authorization else ""
-        _ADMIN_SESSIONS.pop(token, None)
+        _drop_session(token)
         return {"ok": True}
 
     @app.post("/admin/api/change-credentials")
@@ -1231,19 +1069,14 @@ def register_admin(app, g):
                           "last_at": snap["last_send_at"],
                           "last_worker": snap["last_send_worker"],
                           "last_error": snap["last_error"]},
-                "reports_queued": REPORTS.queued_count(),
                 "workers_count": len(workers),
                 "accounts_count": len(accounts),
-                "unboarded_count": sum(1 for a in accounts
-                                       if not a["onboarded"]),
+                "members_count": len(get_all_members() or {}),
                 "leader": _leader_view(),
                 "send_key": {"masked": _mask_key(get_send_key()),
                              "source": get_send_key_source()},
                 "must_change_password": _must_change_password(),
-                "access": _access_view(),
-                "upload_key_configured": any(
-                    c.get("upload_key_hash") or c.get("upload_key")
-                    for c in get_workers().values())}
+                "access": _access_view()}
 
     def _access_view():
         cfg = _get_access_config()
@@ -1264,7 +1097,7 @@ def register_admin(app, g):
                           authorization: str | None = Header(default=None)):
         """保存公网地址 {public_url} (固定 direct 公网模式)。
         必须填 https 公网地址 (localhost 允许 http), 填错 400。
-        保存后新安装单立即按新地址生成。"""
+        保存后立即生效。"""
         _check_admin_session(authorization)
         body = body or {}
         try:
@@ -1290,41 +1123,26 @@ def register_admin(app, g):
                           authorization: str | None = Header(default=None)):
         """领队开始网页登录：填标签、选身份，后台临时起浏览器，
         在直播画面里登录 muse.ai，登上后自动保存验证。
-        一次只允许一个登录会话，已有会话进行中时报 409。"""
+        已有未完成会话自动接管取消，不等待、不报 409。"""
         _check_admin_session(authorization)
-        label, role, worker_label = _validate_login_form(body)
+        (label, role, worker_label,
+         responsibilities, position) = _validate_login_form(body)
         try:
             session = _login_manager.start(
                 kind="admin", label=label, role=role,
-                worker_label=worker_label)
+                worker_label=worker_label, proxy=body.get("proxy"),
+                responsibilities=responsibilities, position=position)
         except LoginBusyError as e:
             raise HTTPException(status_code=409, detail=str(e))
         return {"ok": True, "session": session}
 
     @app.get("/admin/api/login-session")
     def admin_login_status(authorization: str | None = Header(default=None)):
-        """当前登录会话的状态（朋友在登时也只能看到进行状态，
-        看不到画面）。没有进行中的会话时，返回最近一次已结束的
-        会话（让领队能看到最终结果），再没有就 session 为 null。"""
+        """当前自用登录会话状态。没有进行中的会话时返回最近一次
+        已结束的会话，再没有就 session 为 null。"""
         _check_admin_session(authorization)
         session = _login_manager.current() or _login_manager.last()
         return {"ok": True, "session": session}
-
-    @app.get("/admin/api/login-session/shot")
-    def admin_login_shot(authorization: str | None = Header(default=None)):
-        """当前登录会话的最新一帧画面（JPEG）。朋友在登时不给后台看
-        画面（隔离），报 403；没有画面时报 204。"""
-        _check_admin_session(authorization)
-        cur = _login_manager.current_full()
-        if cur is None:
-            return Response(status_code=204)
-        if cur.kind == "friend":
-            raise HTTPException(
-                status_code=403, detail="朋友正在用自己的链接登录，画面不给后台看")
-        shot = _login_manager.shot(cur.session_id)
-        if not shot:
-            return Response(status_code=204)
-        return Response(content=shot, media_type="image/jpeg")
 
     @app.post("/admin/api/login-session/input")
     def admin_login_input(body: dict,
@@ -1333,8 +1151,8 @@ def register_admin(app, g):
         body: {session_id, type: click|key|text|wheel, ...}。"""
         _check_admin_session(authorization)
         cur = _login_manager.current_full()
-        if cur is None or cur.kind != "admin":
-            raise HTTPException(status_code=404, detail="没有进行中的后台登录会话")
+        if cur is None:
+            raise HTTPException(status_code=404, detail="没有进行中的登录会话")
         try:
             _login_manager.input(cur.session_id, body or {})
         except KeyError:
@@ -1351,270 +1169,162 @@ def register_admin(app, g):
         _login_manager.cancel(cur.session_id)
         return {"ok": True, "cancelled": True}
 
-    @app.post("/admin/api/login-link")
-    def admin_login_link(body: dict,
-                         authorization: str | None = Header(default=None)):
-        """生成一条一次性登录链接：领队把链接发给要入编的人，对方自己
-        点开、在 NAS 浏览器里登录，登上后账号自动保存为未入编。
-        10 分钟有效、用一次作废。口令本身不进日志；链接只返回一次。
-        已有没用过的链接时不再报 409：直接作废旧链接、发一条新的
-        （并在返回里说明作废了哪几条）；只有朋友正用旧链接登录时
-        才报 409，让他先登完。"""
+    @app.post("/admin/api/login-session/control")
+    def admin_login_control(body: dict,
+                            authorization: str | None = Header(default=None)):
+        """登录窗工具栏: restart 重开浏览器 / clear 清缓存重登
+        (新账号=新临时 profile; 存量重登=清原 profile 内容后
+        复用同一目录, 这是唯一清存量数据的入口) / renew 静默
+        续期 (延长会话, profile 保活不抓 Cookie) / close 关闭。
+        重登会话的 restart/clear 保持同一成员/账号/profile。"""
         _check_admin_session(authorization)
-        label, role, worker_label = _validate_login_form(body)
-        tokens = _load_login_tokens()
-        now = time.time()
-        running_token = _running_login_token()
-        replaced = []
-        for tok, rec in _pending_login_tokens(tokens, now):
-            if _login_token_key_matches(tok, running_token):
-                raise HTTPException(
-                    status_code=409,
-                    detail="朋友正在用这条链接登录，先等他登完再生成新链接")
-            rec["used"] = True  # 作废：_check_login_token 会把它当无效链接
-            replaced.append(rec.get("label", ""))
-        token = secrets.token_urlsafe(24)
-        # 只存 sha256, 明文只在这次响应里返回一次, 不落盘不记日志。
-        tokens[_login_token_hash(token)] = {"label": label, "role": role,
-                         "worker_label": worker_label,
-                         "created_at": now,
-                         "expires_at": now + LOGIN_TOKEN_TTL_S,
-                         "used": False}
-        _save_login_tokens(tokens)
-        return {"ok": True, "token": token,
-                "path": "/login/" + token,
-                "expires_in_s": LOGIN_TOKEN_TTL_S,
-                "replaced": bool(replaced),
-                "replaced_labels": replaced}
-
-    @app.get("/admin/api/login-link")
-    def admin_login_link_status(authorization: str | None = Header(default=None)):
-        """当前还有没有没用过的一次性登录链接：有就返回它的标签和
-        剩余有效期（以及朋友是不是正在用它登录），没有返回 null，
-        免得领队被已发过的链接吓一跳。"""
-        _check_admin_session(authorization)
-        tokens = _load_login_tokens()
-        now = time.time()
-        running_token = _running_login_token()
-        pend = _pending_login_tokens(tokens, now)
-        if not pend:
-            return {"ok": True, "pending": None}
-        tok, rec = sorted(pend, key=lambda kv: kv[1].get("expires_at", 0))[0]
-        return {"ok": True, "pending": {
-            "label": rec.get("label", ""),
-            "role": rec.get("role", ""),
-            "expires_at": rec.get("expires_at", 0),
-            "expires_in_s": max(0, int(rec.get("expires_at", 0) - now)),
-            "running": _login_token_key_matches(tok, running_token)}}
-
-    @app.post("/admin/api/login-link/revoke")
-    def admin_login_link_revoke(authorization: str | None = Header(default=None)):
-        """撤销所有没用过的一次性登录链接（朋友正用着的那条除外）。
-        撤销后旧链接点开即报“登录链接无效或已过期”。"""
-        _check_admin_session(authorization)
-        tokens = _load_login_tokens()
-        now = time.time()
-        running_token = _running_login_token()
-        revoked = []
-        for tok, rec in _pending_login_tokens(tokens, now):
-            if _login_token_key_matches(tok, running_token):
-                continue
-            rec["used"] = True
-            revoked.append(rec.get("label", ""))
-        if revoked:
-            _save_login_tokens(tokens)
-        return {"ok": True, "revoked": len(revoked),
-                "revoked_labels": revoked,
-                "running_kept": running_token is not None}
-
-    # ---------- 朋友一次性登录链接（不走后台登录，凭链接里的口令鉴权） ----------
-    def _check_login_token(token):
-        """校验朋友登录链接的口令（按 sha256 查, 兼容旧明文键）：
-        存在、没过期；没用过、或正绑在进行中的会话上、或刚结束的
-        会话就是这条链接的（让朋友能看到最终结果）。其余情况报 401。
-        旧明文条目在 friend_login_start 核销时删除, 这里只读不删
-        (朋友页/状态/画面要多次校验同一条链接)。"""
-        token = str(token or "")
-        tokens = _load_login_tokens()
-        _key, rec, _legacy = _find_login_token(tokens, token)
+        action = str((body or {}).get("action") or "").strip()
         cur = _login_manager.current_full()
-        if cur is not None and token and cur.token == token:
-            # 旧明文条目核销后已删, 会话进行中凭会话本身放行。
-            return rec or {"label": cur.label, "role": cur.role,
-                           "worker_label": cur.worker_label,
-                           "expires_at": cur.expires_at, "used": True}
-        if not rec or time.time() > rec.get("expires_at", 0):
-            raise HTTPException(status_code=401, detail="登录链接无效或已过期")
-        if not rec.get("used"):
-            return rec
-        if _login_manager.last_for_token(token) is not None:
-            return rec
-        raise HTTPException(status_code=401, detail="登录链接已用过")
+        if action == "close":
+            if cur is None:
+                return {"ok": True, "closed": False}
+            _login_manager.cancel(cur.session_id)
+            return {"ok": True, "closed": True}
+        if cur is None:
+            raise HTTPException(status_code=404,
+                                detail="没有进行中的登录会话")
+        if action == "renew":
+            cur.expires_at = max(cur.expires_at, time.time()) + 1800
+            return {"ok": True, "action": action,
+                    "expires_at": cur.expires_at,
+                    "detail": "已静默续期 30 分钟（profile 保活）"}
+        if action in ("restart", "clear"):
+            label, role, worker_label = cur.label, cur.role, cur.worker_label
+            responsibilities = getattr(cur, "responsibilities", "")
+            position = getattr(cur, "position", "")
+            proxy_provider = cur._proxy_provider
+            # start 自动接管取消旧会话，不再等它收尾（最长曾等 30 秒）；
+            # 同一 profile 的重登例外, start 内等旧浏览器关完再开。
+            extra = {}
+            if getattr(cur, "mode", "new") == "relogin":
+                extra = {"mode": "relogin",
+                         "member_id": cur.member_id,
+                         "account_id": cur.account_id,
+                         "profile_dir": cur.profile_dir,
+                         "clear_profile_first": action == "clear"}
+            try:
+                session = _login_manager.start(
+                    kind="admin", label=label, role=role,
+                    worker_label=worker_label,
+                    proxy_provider=proxy_provider,
+                    responsibilities=responsibilities, position=position,
+                    **extra)
+            except LoginBusyError as e:
+                raise HTTPException(status_code=409, detail=str(e))
+            return {"ok": True, "action": action, "session": session}
+        raise HTTPException(status_code=400,
+                            detail="action 必须是 restart/clear/renew/close")
 
-    @app.post("/login/api/session/start")
-    def friend_login_start(body: dict):
-        """朋友点“开始登录”：核销口令（用一次作废）、起登录会话。
-        已有会话进行中时报 409，口令不核销（可稍后再点）。
-        浏览器起不来时口令退还（同一条链接可再点一次）。"""
+    # ---------- 存量重登 (登录失效/换专属代理时, owner 2026-12-16) ----------
+    def _resolve_relogin(body):
+        """解析重登目标: {member_id: 技师 id|"leader", proxy?}。
+        proxy 缺省=用现有专属代理; null=直连; 对象=改后的代理
+        (密码留空保留原密码)。返回 (member_id, label, acc,
+        profile_dir, proxy)。找不到/格式不对抛 HTTPException。
+        只解析不落盘: 代理成功验证后才保存 (见 _relogin_finalize)。"""
         body = body or {}
-        token = str(body.get("token", "")).strip()
-        rec = _check_login_token(token)
-        if rec.get("used"):
-            raise HTTPException(status_code=401, detail="登录链接已用过")
-        tokens = _load_login_tokens()
-        key, stored, legacy = _find_login_token(tokens, token)
-        if stored is None:
-            raise HTTPException(status_code=401, detail="登录链接无效或已过期")
-        if legacy:
-            # 旧明文条目用一次后删: 明文键从盘上消失, 之后凭会话放行;
-            # 启动失败退还时按哈希重建 (见 _refund_login_token)。
-            del tokens[key]
+        member_id = str(body.get("member_id") or "").strip()
+        if not member_id:
+            raise HTTPException(status_code=400,
+                                detail="member_id 不能为空")
+        if member_id == "leader":
+            leader = _load_leader(list_all_accounts)
+            aid = leader.get("account_id")
+            if not aid:
+                raise HTTPException(
+                    status_code=400,
+                    detail="领队未关联任何账号，没法重新登录；"
+                           "先用「添加技师」登录领队账号或更换领队")
+            acc = next((a for a in _load_accounts_file(
+                LOCAL_ACCOUNTS_FILE) if a.get("id") == aid), None)
+            label = leader.get("label") or "领队"
+            existing_proxy = leader.get("proxy")
         else:
-            tokens[key]["used"] = True
-        _save_login_tokens(tokens)
+            cfg = get_member_config(member_id)
+            if cfg is None:
+                raise HTTPException(status_code=404,
+                                    detail="member not found")
+            acc = (load_session_for_member(member_id, cfg)
+                   if load_session_for_member else
+                   load_session_for_worker(member_id, cfg))
+            label = cfg.get("label") or member_id
+            existing_proxy = cfg.get("proxy")
+        if not acc or not acc.get("id"):
+            raise HTTPException(
+                status_code=400,
+                detail="该成员没有可用的登录账号记录（账号可能已删），"
+                       "没法重新登录")
+        profile_dir = profile_dir_for_account(acc)
+        if not profile_dir:
+            raise HTTPException(status_code=400,
+                                detail="该成员没有 profile 目录")
+        if "proxy" not in body:
+            proxy = existing_proxy or __import__(
+                "global_proxy").load_global_proxy()
+        elif body.get("proxy") is None:
+            proxy = None
+        else:
+            raw = body.get("proxy")
+            try:
+                proxy = normalize_login_proxy(raw)
+            except ValueError as e:
+                raise HTTPException(status_code=400, detail=str(e))
+            if proxy and isinstance(raw, dict) \
+                    and raw.get("password") == "" \
+                    and isinstance(existing_proxy, dict) \
+                    and existing_proxy.get("password"):
+                # 密码留空 = 保留原密码 (与编辑技师同口径)。
+                proxy = {**proxy,
+                         "password": existing_proxy["password"]}
+        return member_id, label, acc, profile_dir, proxy
+
+    @app.post("/admin/api/relogin/preflight")
+    def admin_relogin_preflight(
+            body: dict,
+            authorization: str | None = Header(default=None)):
+        """重登前预检: 走该成员 (可改后的) 专属代理或直连探
+        muse.ai + auth.meta.com, 不开窗、不动 profile/登录态。
+        任一不通 ok=False 并明示哪个域名。"""
+        _check_admin_session(authorization)
+        member_id, label, acc, profile_dir, proxy = \
+            _resolve_relogin(body)
+        pre = preflight_login_exit(proxy)
+        return {"ok": pre["ok"], "member_id": member_id,
+                "label": label, "exit_type": pre["exit_type"],
+                "results": pre["results"], "detail": pre["detail"]}
+
+    @app.post("/admin/api/relogin/start")
+    def admin_relogin_start(
+            body: dict,
+            authorization: str | None = Header(default=None)):
+        """打开存量重登登录窗: 复用原 profile (不清数据), 预检
+        不通不开窗 (会话 failed 明示), 成功验证后保存代理并
+        触发额度/头像/历史刷新。技师有在途任务时拒绝 (profile
+        正被派单浏览器占用)。"""
+        _check_admin_session(authorization)
+        member_id, label, acc, profile_dir, proxy = \
+            _resolve_relogin(body)
+        if member_id != "leader" \
+                and get_in_flight().get(member_id, 0) > 0:
+            raise HTTPException(
+                status_code=409,
+                detail=f"{label} 有在途任务，profile 正被派单占用；"
+                       "等任务结束后再重新登录")
         try:
             session = _login_manager.start(
-                kind="friend", label=rec["label"], role=rec["role"],
-                worker_label=rec["worker_label"], token=token)
+                kind="admin", label=acc.get("label") or label,
+                role="relogin", worker_label=label, proxy=proxy,
+                mode="relogin", member_id=member_id,
+                account_id=acc["id"], profile_dir=profile_dir)
         except LoginBusyError as e:
-            # 没核销成: 按哈希键退还 (旧明文也不再写回盘上)。
-            tokens = _load_login_tokens()
-            k2, r2, _l2 = _find_login_token(tokens, token)
-            if r2 is not None:
-                r2["used"] = False
-            else:
-                tokens[_login_token_hash(token)] = {**rec, "used": False}
-            _save_login_tokens(tokens)
             raise HTTPException(status_code=409, detail=str(e))
-        return {"ok": True, "session": session}
-
-    @app.get("/login/api/session/status")
-    def friend_login_status(token: str = ""):
-        """朋友看自己的登录状态：进行中、刚结束的结果、或还没开始。"""
-        _check_login_token(token)
-        cur = _login_manager.current_full()
-        if cur is not None:
-            if cur.token != token:
-                raise HTTPException(status_code=403, detail="不是你的登录会话")
-            return {"ok": True, "session": cur.public()}
-        last = _login_manager.last_for_token(token)
-        if last is not None:
-            return {"ok": True, "session": last}
-        return {"ok": True,
-                "session": {"session_id": None, "kind": "friend",
-                            "label": "", "status": "idle", "detail": "",
-                            "started_at": 0, "expires_at": 0,
-                            "result": None}}
-
-    @app.get("/login/api/session/shot")
-    def friend_login_shot(token: str = ""):
-        """朋友看自己的登录画面（JPEG）。"""
-        _check_login_token(token)
-        cur = _login_manager.current_full()
-        if cur is None or cur.token != token:
-            return Response(status_code=204)
-        shot = _login_manager.shot(cur.session_id)
-        if not shot:
-            return Response(status_code=204)
-        return Response(content=shot, media_type="image/jpeg")
-
-    @app.post("/login/api/session/input")
-    def friend_login_input(body: dict):
-        """朋友把鼠标 / 键盘 / 滚轮指令转发进自己的登录浏览器。"""
-        body = body or {}
-        token = str(body.get("token", "")).strip()
-        _check_login_token(token)
-        cur = _login_manager.current_full()
-        if cur is None or cur.token != token:
-            raise HTTPException(status_code=404, detail="没有进行中的登录会话")
-        try:
-            _login_manager.input(cur.session_id, body)
-        except KeyError:
-            raise HTTPException(status_code=404, detail="登录会话已结束")
-        return {"ok": True}
-
-    @app.post("/login/api/session/cancel")
-    def friend_login_cancel(body: dict):
-        """朋友取消自己的登录会话。"""
-        body = body or {}
-        token = str(body.get("token", "")).strip()
-        _check_login_token(token)
-        cur = _login_manager.current_full()
-        if cur is None or cur.token != token:
-            return {"ok": True, "cancelled": False}
-        _login_manager.cancel(cur.session_id)
-        return {"ok": True, "cancelled": True}
-
-    @app.get("/login/{token}", include_in_schema=False)
-    def friend_login_page(token: str):
-        """朋友登录页：不用后台登录，凭链接里的口令看。
-        只给看自己的登录画面，不给看后台。"""
-        _check_login_token(token)
-        return HTMLResponse(LOGIN_HTML.replace("__LOGIN_TOKEN__", token))
-
-    @app.post("/admin/api/accounts/{account_id}/onboard")
-    def admin_onboard(account_id: str, body: dict,
-                      authorization: str | None = Header(default=None)):
-        """把未入编账号设成技师: 起名字, 写进 workers.json (不再写
-        空 upload_key; 专属 key 由安装单口令兑换时签发、只存哈希)。
-        账号本身不动。"""
-        _check_admin_session(authorization)
-        acc = next((a for a in list_all_accounts()
-                    if a.get("id") == account_id), None)
-        if not acc:
-            raise HTTPException(status_code=404, detail="account not found")
-        links = _worker_links()
-        if account_id in links:
-            raise HTTPException(status_code=400, detail="该账号已经是技师了")
-        worker_label = str(body.get("label", "")).strip() or acc["label"]
-        if len(worker_label) > 50:
-            raise HTTPException(status_code=400, detail="技师名字不超过 50 字")
-        if any(c["label"] == worker_label for c in get_workers().values()):
-            raise HTTPException(
-                status_code=400, detail=f"技师名字已存在: {worker_label}")
-        workers = get_workers()
-        wid = _next_worker_id(workers)
-        workers[wid] = {"label": worker_label, "proxy": None,
-                        "account_id": account_id,
-                        "personality": "", "position": "",
-                        "responsibilities": "", "status": "待命", "notes": ""}
-        save_workers_config(workers)
-        # 入编即自动派安装单 (脚本 + 一次性口令), 技师收到自己装、自己取 key、自己测。
-        _token, dispatched = _dispatch_install_task(wid, worker_label)
-        return {"ok": True, "worker": _admin_worker(wid, workers[wid]),
-                "install": {"dispatched": dispatched}}
-
-    @app.post("/admin/api/onboard-token")
-    def admin_onboard_token(body: dict,
-                            authorization: str | None = Header(default=None)):
-        """给一个技师生成一次性入编口令 (10 分钟有效、用一次作废)。
-        领队把口令发给技师, 技师凭口令 POST /onboard 取一次上传 key。
-        用于: 入编时自动派单失败后手动补发、key 轮换后技师重新取 key。
-        口令只返回一次, 不记日志。"""
-        _check_admin_session(authorization)
-        wid = str(body.get("worker", "")).strip()
-        workers = get_workers()
-        if wid not in workers:
-            raise HTTPException(status_code=404, detail="worker not found")
-        label = workers[wid].get("label", wid)
-        token = _issue_onboard_token(wid, label)
-        return {"ok": True, "worker": wid, "label": label,
-                "token": token, "expires_in_s": 600}
-
-    @app.post("/admin/api/workers/{wid}/send-install")
-    def admin_send_install(wid: str,
-                           authorization: str | None = Header(default=None)):
-        """(重新)给技师派安装单: 生成新的一次性口令、拼安装单、后台线程发出。
-        用于入编时自动派单失败后手动重派, 或技师重装脚本。
-        口令不记日志、不返回 (在派出的消息里)。"""
-        _check_admin_session(authorization)
-        workers = get_workers()
-        if wid not in workers:
-            raise HTTPException(status_code=404, detail="worker not found")
-        label = workers[wid].get("label", wid)
-        _token, dispatched = _dispatch_install_task(wid, label)
-        return {"ok": True, "worker": wid, "label": label,
-                "install": {"dispatched": dispatched}}
+        return {"ok": True, "member_id": member_id, "label": label,
+                "session": session}
 
     @app.post("/admin/api/accounts/{account_id}/set-leader")
     def admin_set_leader(account_id: str,
@@ -1627,10 +1337,12 @@ def register_admin(app, g):
             raise HTTPException(status_code=404, detail="account not found")
         old_leader = _load_leader(list_all_accounts)
         changed = old_leader.get("account_id") != account_id
+        _mid, _mcfg = _member_for_account(account_id)
         _save_leader({"account_id": account_id, "label": acc["label"],
-                      "notes": ""}, reset_config=changed)
-        install = _dispatch_leader_install_task(account_id, acc["label"])
-        return {"ok": True, "leader": _leader_view(), "install": install}
+                      "notes": "",
+                      "proxy": (_mcfg or {}).get("proxy")},
+                     reset_proxy=changed)
+        return {"ok": True, "leader": _leader_view()}
 
     @app.delete("/admin/api/accounts/{account_id}")
     def admin_delete_account(account_id: str,
@@ -1662,7 +1374,7 @@ def register_admin(app, g):
         leader = _load_leader(list_all_accounts)
         if leader.get("account_id") == account_id:
             _save_leader({"account_id": None, "label": "领队", "notes": ""},
-                         reset_config=True)
+                         reset_proxy=True)
         return {"ok": True, "removed_worker": removed_worker}
 
     # ---------- 技师 ----------
@@ -1673,7 +1385,7 @@ def register_admin(app, g):
         presence = list_session_presence()
         accounts = {a["id"]: a for a in list_all_accounts()}
         out = []
-        for wid, cfg in get_workers().items():
+        for wid, cfg in (get_account_members() or {}).items():
             p = presence.get(wid, {}) if isinstance(presence, dict) else {}
             w = _admin_worker(wid, cfg, tests,
                               session_present=bool(p.get("present")))
@@ -1701,19 +1413,51 @@ def register_admin(app, g):
             raise HTTPException(
                 status_code=400,
                 detail="状态由系统自动算 (工作中/待命/离线), 不能手动改")
-        workers = get_workers()
+        workers = get_worker_configs()
         if wid not in workers:
-            raise HTTPException(status_code=404, detail="worker not found")
+            cfg = get_member_config(wid)
+            if not cfg or cfg.get("role") == "leader":
+                raise HTTPException(status_code=404, detail="member not found")
+            patch = {}
+            if "label" in body:
+                label = str(body["label"]).strip()
+                if not label or len(label) > 50:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="成员名字不能为空且不超过 50 字")
+                if any(a.get("id") != cfg.get("account_id")
+                       and a.get("label") == label
+                       for a in list_all_accounts()):
+                    raise HTTPException(
+                        status_code=400, detail=f"账号标签已存在: {label}")
+                patch["label"] = label
+            if "proxy" in body:
+                patch["proxy"] = _proxy_from_body(body["proxy"],
+                                                  cfg.get("proxy"))
+            prof_patch = {k: body[k] for k in (
+                "personality", "position", "responsibilities", "notes")
+                if k in body}
+            if prof_patch:
+                patch.update(_normalize_profile({**cfg, **prof_patch}))
+            for key in ("capabilities", "role_name", "quota_tier"):
+                if key in body:
+                    patch[key] = body[key]
+            patch["member_id"] = wid
+            if not _update_account_record(cfg.get("account_id"), patch):
+                raise HTTPException(status_code=404,
+                                    detail="account not found")
+            return {"ok": True,
+                    "worker": _admin_worker(wid, get_member_config(wid))}
         cur = dict(workers[wid])
         if "label" in body:
             label = str(body["label"]).strip()
             if not label or len(label) > 50:
                 raise HTTPException(
-                    status_code=400, detail="技师名字不能为空且不超过 50 字")
+                    status_code=400, detail="成员名字不能为空且不超过 50 字")
             if any(w != wid and c["label"] == label
                    for w, c in workers.items()):
                 raise HTTPException(
-                    status_code=400, detail=f"技师名字已存在: {label}")
+                    status_code=400, detail=f"成员名字已存在: {label}")
             cur["label"] = label
         if "proxy" in body:
             raw = body["proxy"]
@@ -1745,66 +1489,24 @@ def register_admin(app, g):
         save_workers_config(workers)
         return {"ok": True, "worker": _admin_worker(wid, cur)}
 
-    @app.delete("/admin/api/workers/{wid}")
-    def admin_worker_delete(wid: str,
-                            authorization: str | None = Header(default=None)):
-        """移除一个技师 (只删 workers.json 里的配置, 账号本身还在,
-        会变回"未入编", 以后还能再设成技师)。"""
-        _check_admin_session(authorization)
-        workers = get_workers()
-        if wid not in workers:
-            raise HTTPException(status_code=404, detail="worker not found")
-        label = workers.pop(wid)["label"]
-        save_workers_config(workers)
-        return {"ok": True, "removed": label}
-
-    @app.post("/admin/api/workers/{wid}/rotate-upload-key")
-    def admin_rotate_worker_upload_key(
-            wid: str,
-            authorization: str | None = Header(default=None)):
-        """轮换单个技师的专属上传 Key (owner 只存哈希、明文只回一次,
-        这里不回明文、不记日志, 只回打码/状态)。旧专属 key 立即失效,
-        需重派安装单让技师凭一次性口令取新 key。owner 函数缺失时
-        本地回退: 生成新 key 只存 sha256 到 cfg, 同样不回明文。"""
-        _check_admin_session(authorization)
-        workers = get_workers()
-        if wid not in workers:
-            raise HTTPException(status_code=404, detail="worker not found")
-        fn = g.get("rotate_worker_upload_key") \
-            or g.get("issue_worker_upload_key")
-        if callable(fn):
-            fn(wid)  # 明文返回值直接丢弃, 不回前端、不记日志
-        else:
-            cfg = dict(workers[wid])
-            cfg["upload_key_hash"] = hashlib.sha256(
-                secrets.token_urlsafe(32).encode("utf-8")).hexdigest()
-            cfg.pop("upload_key", None)
-            workers[wid] = cfg
-            save_workers_config(workers)
-        cfg = get_workers().get(wid) or workers[wid]
-        return {"ok": True, "worker": wid,
-                "has_upload_key": True, "upload_key_scope": "worker",
-                "upload_key_masked": "专属已设置",
-                "worker_view": _admin_worker(wid, cfg),
-                "detail": "专属 Key 已轮换，旧 Key 立即失效；请重派安装单，"
-                          "让技师凭一次性口令取新 Key"}
-
     @app.post("/admin/api/workers/{wid}/test")
     def admin_worker_test(wid: str,
                           authorization: str | None = Header(default=None)):
         """测试一个技师的账号 (管理后台「测试」按钮): 用它的会话开一页、
         进主对话确认能正常加载, 不发消息。只读。"""
         _check_admin_session(authorization)
-        cfg = get_workers().get(wid)
+        cfg = get_member_config(wid)
         if cfg is None:
-            raise HTTPException(status_code=404, detail="worker not found")
-        acc = load_session_for_worker(wid, cfg)
+            raise HTTPException(status_code=404, detail="member not found")
+        acc = (load_session_for_member(wid, cfg)
+               if load_session_for_member else
+               load_session_for_worker(wid, cfg))
         if not acc:
             return {"ok": False, "error": "no_session",
                     "detail": "该技师没有可用的登录会话 (账号可能未导入或已删)",
                     "ms": 0}
         return MANAGER.test_account(profile_dir_for_account(acc),
-                                    acc.get("id"), cfg.get("proxy"))
+                                    acc.get("id"), __import__("global_proxy").effective_proxy(cfg))
 
     @app.post("/admin/api/workers/{wid}/test-proxy")
     def admin_worker_test_proxy(wid: str,
@@ -1814,10 +1516,10 @@ def register_admin(app, g):
         复用现有的 _run_curl_proxy_test, 结果同样存进
         proxy-test-state.json。代理不可用不回退直连。"""
         _check_admin_session(authorization)
-        cfg = get_workers().get(wid)
+        cfg = get_member_config(wid)
         if cfg is None:
-            raise HTTPException(status_code=404, detail="worker not found")
-        proxy = cfg.get("proxy")
+            raise HTTPException(status_code=404, detail="member not found")
+        proxy = __import__("global_proxy").effective_proxy(cfg)
         result = _run_curl_proxy_test(proxy)
         out = {"ok": result["ok"], "worker": wid,
                "proxy": proxy["server"] if proxy else "direct",
@@ -1860,14 +1562,29 @@ def register_admin(app, g):
                 status_code=400, detail="领队名字不能为空且不超过 50 字")
         old_leader = _load_leader(list_all_accounts)
         changed = old_leader.get("account_id") != aid
-        _save_leader({"account_id": aid, "label": label, "notes": ""},
-                     reset_config=changed)
-        # 换了领队账号才自动派安装单; 只改名字不派; 不关联账号没法派。
-        install = (_dispatch_leader_install_task(aid, label)
-                   if changed and aid else
-                   {"dispatched": False,
-                    "reason": "unchanged" if not changed else "no_account"})
-        return {"ok": True, "leader": _leader_view(), "install": install}
+        rec = {"account_id": aid, "label": label, "notes": ""}
+        if "proxy" in body:
+            # 领队编辑独立代理 (owner 2026-12-16 21:36, 与技师同
+            # 规格): null=清专属走全局/直连; 密码留空保留原密码。
+            # 保存进 leader.json, leader_proxy() 即时读, 登录/协议/
+            # 额度/派单同出口。换账号未带 proxy 时 reset 清旧代理。
+            raw = body["proxy"]
+            if raw is None:
+                rec["proxy"] = None
+            else:
+                try:
+                    proxy = _normalize_proxy(raw)
+                except ValueError as e:
+                    raise HTTPException(
+                        status_code=400, detail=f"bad proxy: {e}")
+                if (isinstance(raw, dict)
+                        and raw.get("password") == "" and proxy):
+                    old_p = old_leader.get("proxy") or {}
+                    if old_p.get("password"):
+                        proxy["password"] = old_p["password"]
+                rec["proxy"] = proxy
+        _save_leader(rec, reset_proxy=changed)
+        return {"ok": True, "leader": _leader_view()}
 
     @app.post("/admin/api/leader/test")
     def admin_leader_test(authorization: str | None = Header(default=None)):
@@ -1885,32 +1602,65 @@ def register_admin(app, g):
             return {"ok": False, "error": "no_session",
                     "detail": "领队账号的会话找不到了 (可能已被删)", "ms": 0}
         return MANAGER.test_account(profile_dir_for_account(acc),
-                                    acc.get("id"), None)
+                                    acc.get("id"),
+                                    __import__('global_proxy').effective_proxy(dedicated=leader.get('proxy')))
 
-    @app.post("/admin/api/leader/send-install")
-    def admin_leader_send_install(
+    @app.post("/admin/api/leader/test-proxy")
+    def admin_leader_test_proxy(
             authorization: str | None = Header(default=None)):
-        """重派领队安装单 (后台「重派领队安装单」按钮): 生成新一次性
-        口令、拼安装单、后台线程发到领队主对话。存量领队部署后默认
-        未配置, 靠这个按钮手动触发; 已配置也可重派 (force)。
-        口令不记日志、不返回 (在派出的消息里)。"""
+        """测领队代理 (与技师 test-proxy 同款): 测当前生效出口
+        (专属优先, 无专属走全局, 都没有直连), 结果存
+        proxy-test-state.json 的 leader 项。不可用不回退。"""
         _check_admin_session(authorization)
         leader = _load_leader(list_all_accounts)
-        aid = leader.get("account_id")
-        if not aid:
-            raise HTTPException(
-                status_code=400,
-                detail="领队未关联任何账号, 没法派安装单: 先点「更换领队」"
-                "选已导入账号, 或在下方用网页登录添加领队账号"
-                " (添加后自动派单), 关联后再重派")
-        install = _dispatch_leader_install_task(
-            aid, leader.get("label") or "领队", force=True)
-        return {"ok": True, "leader": _leader_view(), "install": install}
+        proxy = __import__("global_proxy").effective_proxy(
+            dedicated=leader.get("proxy"))
+        result = _run_curl_proxy_test(proxy)
+        out = {"ok": result["ok"], "worker": "leader",
+               "proxy": proxy["server"] if proxy else "direct",
+               "exit_ip": result.get("exit_ip"),
+               "latency_ms": result.get("latency_ms"),
+               "error": result.get("error"),
+               "error_detail": result.get("error_detail"),
+               "tested_at": datetime.now(CST).isoformat(
+                   timespec="seconds")}
+        state = _load_proxy_tests()
+        state["leader"] = out
+        _save_proxy_tests(state)
+        return out
+
+    # ---------- 自定义头像 (owner 2026-12-16, 参考设计) ----------
+    @app.get("/admin/api/avatars")
+    def admin_avatars_get(authorization: str | None = Header(default=None)):
+        _check_admin_session(authorization)
+        from custom_avatar import default_gradient, get_avatars
+        return {"ok": True, "avatars": get_avatars(),
+                "defaults": {wid: default_gradient(wid)
+                             for wid in (get_all_members() or {})}}
+
+    @app.post("/admin/api/avatars/{wid}")
+    def admin_avatar_post(wid: str, body: dict,
+                          authorization: str | None = Header(default=None)):
+        _check_admin_session(authorization)
+        from custom_avatar import set_avatar
+        try:
+            avatar = set_avatar(wid, body)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        return {"ok": True, "worker_id": wid, "avatar": avatar}
+
+    @app.delete("/admin/api/avatars/{wid}")
+    def admin_avatar_delete(wid: str,
+                            authorization: str | None = Header(default=None)):
+        _check_admin_session(authorization)
+        from custom_avatar import reset_avatar
+        return {"ok": True, "worker_id": wid,
+                "reset": reset_avatar(wid)}
 
     @app.post("/admin/api/rotate-send-key")
     def admin_rotate_send_key(authorization: str | None = Header(default=None)):
-        """轮换发送 key (领队的 key): 生成新 key 写进 NAS 的 send-key.txt,
-        旧 key 立即失效。轮换后领队需从 NAS 文件直接读新 key
+        """轮换发送 key (领队的 key): 生成新 key 写进 服务器 的 send-key.txt,
+        旧 key 立即失效。轮换后领队需从 服务器 文件直接读新 key
         (SSH 读文件), 面板里存的那份也要跟着换, 否则派单会报 401。"""
         _check_admin_session(authorization)
         new_key = rotate_send_key()
@@ -1924,1575 +1674,584 @@ def register_admin(app, g):
         _check_admin_session(authorization)
         return {"ok": True, "key": get_send_key()}
 
+    # ---------- 额度快照 (一期, quota_service.py) ----------
+    @app.get("/admin/api/quota/snapshots")
+    def admin_quota_snapshots(authorization: str | None = Header(default=None)):
+        _check_admin_session(authorization)
+        qs = g.get("_quota_service")
+        if qs is None:
+            return {"ok": False, "snapshots": {}, "updated_at": None}
+        store = qs.load_snapshots()
+        snaps = store.get("snapshots") or {}
+        return {"ok": True, "updated_at": store.get("updated_at"),
+                "snapshots": snaps,
+                "distribution": qs.distribution(snaps),
+                "warnings": {wid: qs.quota_warning(snap)
+                             for wid, snap in snaps.items()}}
+
+    @app.post("/admin/api/quota/refresh")
+    def admin_quota_refresh(body: dict | None = None,
+                            authorization: str | None = Header(default=None)):
+        _check_admin_session(authorization)
+        fn = g.get("_quota_refresh_once")
+        if not callable(fn):
+            return {"ok": False, "error": "quota unavailable"}
+        only = (body or {}).get("worker_id") or None
+        threading.Thread(target=fn, args=(only,),
+                         daemon=True).start()
+        return {"ok": True, "started": True, "worker_id": only}
+
+    # ---------- 模块挂载 ----------
+    # admin.py 只留基础配置与挂载点, 各域模块在这里挂载;
+    # 任一模块缺失只告警, 不拖垮旧后台。
+    def _phase2_ctx():
+        from admin_shell import render_shell as _render_shell
+        return {"check_session": _check_admin_session,
+                "get_workers": get_workers,
+                "get_dispatch_workers": get_workers,
+                "get_account_members": get_account_members,
+                "get_all_members": get_all_members,
+                "render_shell": _render_shell}
+
+    try:
+        from works_wall import register_works_admin
+        _ctx = _phase2_ctx()
+        _ctx["get_workers"] = get_all_members
+        _ctx["deliveries_dir"] = g.get("DELIVERIES_DIR")
+        register_works_admin(app, _ctx)
+    except Exception as e:  # noqa: BLE001
+        log.warning("works admin unavailable: %s", e)
+    # ---------- 记忆 ----------
+    try:
+        from memory_hub import (register_memory_admin,
+                                proto_memory_search_factory)
+        _ctx = _phase2_ctx()
+        _ctx["get_workers"] = get_all_members
+        _manager = g.get("MANAGER")
+        if _manager is not None:
+            _ctx["proto_memory_search"] = proto_memory_search_factory(
+                fetch_cookies=lambda wid: _manager.fetch_cookies(wid),
+                get_workers=get_all_members,
+                enabled_flag=(lambda worker_id=None: g["_proto_enabled"](worker_id)
+                              if callable(g.get("_proto_enabled"))
+                              else False))
+        register_memory_admin(app, _ctx)
+    except Exception as e:  # noqa: BLE001
+        log.warning("memory admin unavailable: %s", e)
+    # ---------- 私聊/群聊 ----------
+    try:
+        from private_chat import register_private_chat_admin
+        _ctx = _phase2_ctx()
+        _ctx["get_workers"] = get_account_members
+        _ctx["dispatch_fn"] = _member_dispatch_fn
+        # 群选项卡私聊点选镜像: group_chat 注册后填 holder。
+        g["_OPTION_MIRROR"] = {}
+        _ctx["option_choice_fn"] = (
+            lambda wid, sid, text:
+            (g.get("_OPTION_MIRROR") or {}).get("fn")
+            and g["_OPTION_MIRROR"]["fn"](wid, sid, text))
+        _mgr = g.get("MANAGER")
+        _ctx["leader_history_provider"] = (
+            _mgr.read_leader_history if _mgr is not None else None)
+        _ctx["deliveries_dir"] = g.get("DELIVERIES_DIR")
+        # 领队进私聊列表（owner 2026-12-16）：置顶 1 对 1，
+        # 发送走领队 profile，不登记任务/不计派单，防回环。
+        def _chat_leader():
+            view = _leader_view()
+            if not view.get("account_id"):
+                return None
+            quota = None
+            _qs = g.get("_quota_service")
+            if _qs is not None:
+                try:
+                    quota = ((_qs.load_snapshots() or {}).get("snapshots") or {}).get("leader")
+                except Exception:  # noqa: BLE001
+                    quota = None
+            return {"label": view.get("label") or "领队",
+                    "account_id": view.get("account_id"),
+                    "status": ("待命" if view.get("session_present")
+                               else "离线"),
+                    "quota": quota}
+        def _leader_dispatch(wid, message, session_id=None,
+                             options=None):
+            if isinstance(options, dict) and options.get("contract"):
+                return {"ok": False, "channel": None, "task_id": None,
+                        "session_id": session_id, "error": "leader_not_dispatch_target",
+                        "status": "leader_not_dispatch_target", "safe_to_retry": True,
+                        "uncertain": False,
+                        "detail": "领队不能派任务契约，本条未发送"}
+            view = _leader_view()
+            manager = g.get("MANAGER")
+            if manager is None or not view.get("account_id"):
+                return {"ok": False, "channel": None,
+                        "detail": "领队账号未关联，无法发送"}
+            if session_id:
+                # 旁聊只能走协议进该旁聊，绝不回退浏览器主对话
+                # (owner 2026-12-16: 旁聊消息串到主会话真因)。
+                proto = g.get("_proto_sidecar")
+                if proto is None or not (
+                        callable(g.get("_proto_enabled"))
+                        and g["_proto_enabled"]("leader")):
+                    return {"ok": False, "channel": None,
+                            "session_id": session_id,
+                            "detail": "协议已关闭，旁聊未发送（未改发主会话）"}
+                pres = proto.send_via_proto(
+                    "leader", message, session_id=session_id,
+                    fetch_cookies=lambda w: manager.fetch_cookies(w),
+                    proxy=(g["leader_proxy"]()
+                           if callable(g.get("leader_proxy")) else None),
+                    enabled=True)
+                return {"ok": bool(pres.get("ok")),
+                        "channel": "proto", "task_id": None,
+                        "session_id": pres.get("session_id") or session_id,
+                        "detail": ("旁聊已发送（不登记任务）"
+                                   if pres.get("ok") else
+                                   "旁聊发送失败，未改发主会话："
+                                   + proto.friendly_send_error(pres)),
+                        **_dispatch_meta_fn(pres)}
+            out = manager.send_to_leader(
+                view["account_id"], view.get("label") or "领队",
+                message)
+            return {"ok": bool(out.get("ok")),
+                    "channel": "browser", "task_id": None,
+                    "detail": out.get("detail") or out.get("error")
+                    or "领队主对话（不登记任务）",
+                    **_dispatch_meta_fn(out)}
+        _ctx["get_leader"] = _chat_leader
+        _ctx["leader_dispatch_fn"] = _leader_dispatch
+        _manager = g.get("MANAGER")
+        if _manager is not None:
+            _ctx["fetch_cookies"] = lambda wid: _manager.fetch_cookies(wid)
+        # 文件直传转发 (owner 2026-12-18): 源成员 workspace
+        # 字节经内存中转直写目标成员 workspace, 不落 服务器
+        # 交付目录; 失败明确报错, 不拼文本路径假装转发。
+        def _direct_forward(src_wid, target_wid, rel_path, name):
+            proto = g.get("_proto_sidecar")
+            manager = g.get("MANAGER")
+            if proto is None or manager is None:
+                return {"ok": False, "detail": "协议不可用，未直传"}
+
+            def _proxy(wid):
+                if str(wid) == "leader" and callable(
+                        g.get("leader_proxy")):
+                    return g["leader_proxy"]()
+                cfg = (get_account_members() or {}).get(
+                    str(wid)) or {}
+                return __import__(
+                    "global_proxy").effective_proxy(cfg)
+
+            data = proto.download_member_file(
+                src_wid, rel_path,
+                fetch_cookies=lambda w: manager.fetch_cookies(w),
+                proxy=_proxy(src_wid), enabled=True, timeout=300)
+            if not data:
+                return {"ok": False,
+                        "detail": "源文件取不到，未直传"}
+            if len(data) > 100 * 1024 * 1024:
+                return {"ok": False, "detail": "文件超过直传上限"}
+            import uuid as _uuid
+            from datetime import datetime as _dt
+            safe = _safe_member_filename(name)
+            stamp = _dt.now().strftime("%Y%m%d%H%M%S")
+            dest_rel = (f"workspace/user/files/forward-"
+                        f"{stamp}-{_uuid.uuid4().hex[:6]}-{safe}")
+            out = proto.write_member_file(
+                target_wid, dest_rel, data,
+                fetch_cookies=lambda w: manager.fetch_cookies(w),
+                proxy=_proxy(target_wid), enabled=True)
+            if not out.get("ok"):
+                return out
+            import hashlib as _hl
+            digest = _hl.sha256(data).hexdigest()
+            if out.get("size") != len(data) or (
+                    out.get("sha256") and out["sha256"] != digest):
+                return {"ok": False,
+                        "detail": "直传后大小/哈希校验不一致"}
+            return {"ok": True, "file": {
+                "name": str(name or safe),
+                "stored_name": dest_rel.rsplit("/", 1)[-1],
+                "rel_path": dest_rel, "size": len(data),
+                "sha256": digest, "direct": True}}
+        _ctx["direct_forward_fn"] = _direct_forward
+
+        # 字节直写成员工作区 (只留群聊文件落 服务器, 2026-12-18):
+        # 私聊老板上传附件不再落交付目录, 经内存直写目标成员
+        # workspace/user/files/, 返回 direct 引用随消息派发。
+        def _direct_write(target_wid, name, data):
+            proto = g.get("_proto_sidecar")
+            manager = g.get("MANAGER")
+            if proto is None or manager is None:
+                return {"ok": False, "detail": "协议不可用，未直传"}
+            if not data or len(data) > 100 * 1024 * 1024:
+                return {"ok": False, "detail": "文件为空或超过直传上限"}
+            import uuid as _uuid
+            from datetime import datetime as _dt
+            safe = _safe_member_filename(name)
+            stamp = _dt.now().strftime("%Y%m%d%H%M%S")
+            dest_rel = (f"workspace/user/files/inbox-"
+                        f"{stamp}-{_uuid.uuid4().hex[:6]}-{safe}")
+            if str(target_wid) == "leader" and callable(
+                    g.get("leader_proxy")):
+                _px = g["leader_proxy"]()
+            else:
+                _cfg = (get_account_members() or {}).get(
+                    str(target_wid)) or {}
+                _px = __import__(
+                    "global_proxy").effective_proxy(_cfg)
+            out = proto.write_member_file(
+                target_wid, dest_rel, data,
+                fetch_cookies=lambda w: manager.fetch_cookies(w),
+                proxy=_px, enabled=True)
+            if not out.get("ok"):
+                return out
+            import hashlib as _hl
+            digest = _hl.sha256(data).hexdigest()
+            if out.get("size") != len(data) or (
+                    out.get("sha256") and out["sha256"] != digest):
+                return {"ok": False,
+                        "detail": "直传后大小/哈希校验不一致"}
+            return {"ok": True, "file": {
+                "name": str(name or safe),
+                "stored_name": dest_rel.rsplit("/", 1)[-1],
+                "rel_path": dest_rel, "size": len(data),
+                "sha256": digest, "direct": True}}
+        _ctx["direct_write_fn"] = _direct_write
+        _ctx["protocol_enabled"] = (lambda worker_id=None: g["_proto_enabled"](worker_id)
+                                    if callable(g.get("_proto_enabled"))
+                                    else False)
+        _ctx["enabled_flag"] = _ctx["protocol_enabled"]
+        g["_PRIVATE_CHAT_HUB"] = register_private_chat_admin(app, _ctx)
+    except Exception as e:  # noqa: BLE001
+        log.warning("private chat admin unavailable: %s", e)
+
+    # ---------- 群聊 (2026-12-17 owner: 入群自动专用旁聊
+    # + @ 共享上下文 + 转派单; 群讨论不登记任务) ----------
+    try:
+        from group_chat import register_group_chat_admin
+        _ctx = _phase2_ctx()
+        _ctx["get_members"] = get_all_members
+        _ctx["deliveries_dir"] = g.get("DELIVERIES_DIR")
+        _gmanager = g.get("MANAGER")
+        _gproto = g.get("_proto_sidecar")
+
+        def _group_proxy(wid):
+            if str(wid) == "leader" and callable(
+                    g.get("leader_proxy")):
+                return g["leader_proxy"]()
+            cfg = (get_all_members() or {}).get(str(wid)) or {}
+            return __import__("global_proxy").effective_proxy(cfg)
+
+        def _group_create_session(wid, title):
+            if _gproto is None or _gmanager is None:
+                return {"ok": False, "detail": "协议不可用"}
+            return _gproto.create_session(
+                wid,
+                fetch_cookies=lambda w: _gmanager.fetch_cookies(w),
+                proxy=_group_proxy(wid), title=title, enabled=True,
+                priority=1)
+
+        def _group_archive_session(wid, session_id):
+            if _gproto is None or _gmanager is None:
+                return {"ok": False}
+            return _gproto.archive_session(
+                wid, session_id,
+                fetch_cookies=lambda w: _gmanager.fetch_cookies(w),
+                proxy=_group_proxy(wid), enabled=True)
+
+        def _group_send(wid, message, session_id):
+            if _gproto is None or _gmanager is None:
+                return {"ok": False, "detail": "协议不可用"}
+            expect_atts = any(k in str(message or "") for k in (
+                "生成", "图片", "图", "视频", "音频", "文件",
+                "附件", "海报", "封面"))
+            return _gproto.send_via_proto(
+                wid, message, session_id=session_id,
+                fetch_cookies=lambda w: _gmanager.fetch_cookies(w),
+                proxy=_group_proxy(wid), enabled=True,
+                wait_reply=True, timeout_s=180.0, priority=1,
+                expect_attachments=expect_atts)
+
+        def _group_dispatch_task(wid, message, contract, idem):
+            if isinstance(contract, dict):
+                lines = []
+                if contract.get("expected_output"):
+                    lines.append("期望产出：" + contract["expected_output"])
+                if contract.get("acceptance"):
+                    lines.append("验收标准：" + contract["acceptance"])
+                if lines:
+                    message += chr(10)*2 + "【任务契约】" + chr(10) + chr(10).join(lines)
+            body = {"worker": str(wid), "message": message,
+                    "idempotency_key": idem}
+            internal = g.get("_internal_send")
+            if not callable(internal):
+                return {"ok": False, "detail": "派单通道不可用"}
+            _status, data = internal(body)
+            return {"ok": bool(data.get("ok")),
+                    "task_id": data.get("task_id"),
+                    "detail": data.get("detail")
+                    or data.get("error") or ""}
+
+        def _group_fetch_member_file(wid, rel_path,
+                                     expected_size=None):
+            if _gproto is None or _gmanager is None:
+                return None
+            return _gproto.download_member_file(
+                wid, rel_path,
+                fetch_cookies=lambda w: _gmanager.fetch_cookies(w),
+                proxy=_group_proxy(wid), enabled=True,
+                timeout=300, expected_size=expected_size)
+
+        def _group_direct_write(target_wid, name, data):
+            # 群附件给成员用: 直写成员工作区, 不再复制进 服务器
+            # 交付目录 (只留群聊文件本身落 服务器, 2026-12-18)。
+            if _gproto is None or _gmanager is None:
+                return {"ok": False, "detail": "协议不可用，未直传"}
+            if not data or len(data) > 100 * 1024 * 1024:
+                return {"ok": False, "detail": "文件为空或超过直传上限"}
+            import uuid as _uuid
+            from datetime import datetime as _dt
+            safe = _safe_member_filename(name)
+            stamp = _dt.now().strftime("%Y%m%d%H%M%S")
+            dest_rel = (f"workspace/user/files/inbox-"
+                        f"{stamp}-{_uuid.uuid4().hex[:6]}-{safe}")
+            out = _gproto.write_member_file(
+                target_wid, dest_rel, data,
+                fetch_cookies=lambda w: _gmanager.fetch_cookies(w),
+                proxy=_group_proxy(target_wid), enabled=True)
+            if not out.get("ok"):
+                return out
+            import hashlib as _hl
+            digest = _hl.sha256(data).hexdigest()
+            if out.get("size") != len(data) or (
+                    out.get("sha256") and out["sha256"] != digest):
+                return {"ok": False,
+                        "detail": "直传后大小/哈希校验不一致"}
+            return {"ok": True, "file": {
+                "name": str(name or safe),
+                "stored_name": dest_rel.rsplit("/", 1)[-1],
+                "rel_path": dest_rel, "size": len(data),
+                "sha256": digest, "direct": True}}
+
+        _ctx["direct_write_fn"] = _group_direct_write
+        _ctx["group_file_access_fn"] = g.get(
+            "_issue_group_file_access")
+        _ctx["revoke_group_file_tokens_fn"] = g.get(
+            "_revoke_group_file_tokens")
+        _ctx["create_session_fn"] = _group_create_session
+        _ctx["archive_session_fn"] = _group_archive_session
+        _ctx["group_send_fn"] = _group_send
+        _ctx["fetch_member_file_fn"] = _group_fetch_member_file
+        _ctx["dispatch_task_fn"] = _group_dispatch_task
+        if _gmanager is not None:
+            try:
+                from private_chat import (history_factory,
+                                          sessions_factory)
+                _ctx["history_fn"] = history_factory(
+                    fetch_cookies=lambda wid: _gmanager.fetch_cookies(wid),
+                    get_workers=get_all_members,
+                    enabled_flag=(lambda worker_id=None: True))
+                # 群专用旁聊建前先认领已有「群聊：群名」,
+                # 只复用、不重复建、不建项目旁聊。
+                _ctx["list_sessions_fn"] = sessions_factory(
+                    fetch_cookies=lambda wid: _gmanager.fetch_cookies(wid),
+                    get_workers=get_all_members,
+                    enabled_flag=(lambda worker_id=None: True))
+            except Exception:  # noqa: BLE001
+                pass
+        g["_GROUP_CHAT"] = register_group_chat_admin(app, _ctx)
+        g.setdefault("_OPTION_MIRROR", {})["fn"] = (
+            g["_GROUP_CHAT"].get(
+                "mirror_private_option_choice"))
+    except Exception as e:  # noqa: BLE001
+        log.warning("group chat admin unavailable: %s", e)
+
+    # ---------- Meta 原生定时 ----------
+    # 站内定时已删: 只保留原生定时读取/操作所需的挂载与 ctx,
+    # 不再注入 dispatch (站内到点发送无从触发)。
+    try:
+        from scheduled_hub import register_scheduled_admin
+        _ctx = _phase2_ctx()
+        _ctx["get_workers"] = get_account_members
+        _ctx["protocol_enabled"] = (lambda worker_id=None: g["_proto_enabled"](worker_id)
+                                    if callable(g.get("_proto_enabled"))
+                                    else False)
+        _manager = g.get("MANAGER")
+        if _manager is not None:
+            _ctx["fetch_cookies"] = (
+                lambda wid: _manager.fetch_cookies(wid))
+        g["_SCHEDULED_HUB"] = register_scheduled_admin(app, _ctx)
+    except Exception as e:  # noqa: BLE001
+        log.warning("scheduled admin unavailable: %s", e)
+    # ---------- noVNC/五件套 ----------
+    try:
+        from vnc_login import register_vnc_admin
+        _ctx = _phase2_ctx()
+        def _get_vnc_stack():
+            return _login_manager.current_vnc_stack()
+        def _get_login_sid():
+            cur = _login_manager.current_full()
+            return cur.session_id if cur else None
+        _ctx["get_vnc_stack"] = _get_vnc_stack
+        _ctx["get_login_session_id"] = _get_login_sid
+        _ctx["browse_manager"] = g.get("_browse_manager")
+        register_vnc_admin(app, _ctx)
+    except Exception as e:  # noqa: BLE001
+        log.warning("vnc admin unavailable: %s", e)
+    try:
+        from five_files import register_five_files_admin
+        _ctx = _phase2_ctx()
+        # 领队五件套同弹窗 (owner 2026-12-16): get_workers 补领队
+        # 条目, 协议 fs 出口跟领队专属代理 (没配则直连)。
+        def _workers_with_leader():
+            # 全局名单: 领队+统一成员。
+            return get_all_members()
+        _ctx["get_workers"] = _workers_with_leader
+        _manager = g.get("MANAGER")
+        if _manager is not None:
+            _ctx["fetch_cookies"] = lambda wid: _manager.fetch_cookies(wid)
+            _ctx["enabled_flag"] = (lambda worker_id=None: g["_proto_enabled"](worker_id)
+                                    if callable(g.get("_proto_enabled"))
+                                    else False)
+        register_five_files_admin(app, _ctx)
+    except Exception as e:  # noqa: BLE001
+        log.warning("five files admin unavailable: %s", e)
+
+    try:
+        from fleet_control import register_fleet_admin
+        _ctx = _phase2_ctx()
+        _ctx["get_workers"] = _workers_with_leader
+        _manager = g.get("MANAGER")
+        if _manager is not None:
+            _ctx["fetch_cookies"] = lambda wid: _manager.fetch_cookies(wid)
+            _ctx["enabled_flag"] = (lambda worker_id=None: g["_proto_enabled"](worker_id)
+                                    if callable(g.get("_proto_enabled"))
+                                    else False)
+        register_fleet_admin(app, _ctx)
+    except Exception as e:  # noqa: BLE001
+        log.warning("fleet control admin unavailable: %s", e)
+
+    try:
+        from fleet_extras import register_fleet_extras_admin
+        _ctx = _phase2_ctx()
+        _ctx["get_workers"] = _workers_with_leader
+        _manager = g.get("MANAGER")
+        if _manager is not None:
+            _ctx["fetch_cookies"] = lambda wid: _manager.fetch_cookies(wid)
+            _ctx["enabled_flag"] = (lambda worker_id=None: g["_proto_enabled"](worker_id)
+                                    if callable(g.get("_proto_enabled"))
+                                    else False)
+        register_fleet_extras_admin(app, _ctx)
+    except Exception as e:  # noqa: BLE001
+        log.warning("fleet extras admin unavailable: %s", e)
+
+    try:
+        from admin_shell import register_admin_shell
+        register_admin_shell(app, {
+            "check_session": _check_admin_session,
+            "get_workers": get_all_members,
+            "get_dispatch_workers": get_workers,
+            "admin_worker": _admin_worker,
+            "accounts_view": _accounts_view,
+            "load_proxy_tests": _load_proxy_tests,
+            "list_session_presence": list_session_presence,
+            "list_all_accounts": list_all_accounts,
+            "leader_view": _leader_view,
+        })
+    except ImportError:
+        log.warning("admin_shell module missing; shell pages disabled, "
+                    "legacy admin page unaffected")
+
 
 # ------------------------------------------------------------------
 # 页面 (单文件, iOS Liquid Glass 风格; 深浅色跟随系统 + 手动三档切换,
 # 选择存 localStorage, 默认跟随系统)
 # ------------------------------------------------------------------
 ADMIN_HTML = r'''<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="light dark">
-<title>musehub · 管理后台</title>
+<html lang="zh-CN"><head><meta charset="utf-8">
+__DESKTOP_VIEWPORT__
+<title>musehub · 登录</title>__FAVICON_LINK____PWA_HEAD__
+<script>(function(){try{var m=localStorage.getItem('musehub-theme');
+if(m!=='light'&&m!=='dark'&&m!=='system')m='system';
+var d=m==='dark'||(m==='system'&&window.matchMedia&&
+matchMedia('(prefers-color-scheme: dark)').matches);
+document.documentElement.dataset.themeMode=m;
+document.documentElement.dataset.theme=d?'dark':'light';
+}catch(e){document.documentElement.dataset.theme='light';}})();</script>
 <style>
-:root{
-  --bg:#eef0f6; --text:#1c1c1e; --muted:#6b6b70; --faint:#8e8e93;
-  --card:rgba(255,255,255,.66); --card-solid:#ffffff;
-  --border:rgba(255,255,255,.75); --border-soft:rgba(120,120,128,.18);
-  --shadow:0 10px 32px rgba(60,60,90,.14);
-  --accent:#0a84ff; --accent-soft:rgba(10,132,255,.12);
-  --green:#30d158; --green-soft:rgba(48,209,88,.14);
-  --orange:#ff9500; --orange-soft:rgba(255,149,0,.14);
-  --red:#ff3b30; --red-soft:rgba(255,59,48,.12);
-  --input:rgba(255,255,255,.75);
-  --glow1:rgba(120,140,255,.30); --glow2:rgba(120,220,200,.28); --glow3:rgba(255,170,120,.22);
-  --sheet:rgba(255,255,255,.82);
-}
-@media (prefers-color-scheme: dark){
-  :root:not([data-theme="light"]){
-    --bg:#0b0d14; --text:#f5f5f7; --muted:#9a9aad; --faint:#6e6e7a;
-    --card:rgba(28,28,34,.58); --card-solid:#1c1c1e;
-    --border:rgba(255,255,255,.14); --border-soft:rgba(255,255,255,.12);
-    --shadow:0 10px 32px rgba(0,0,0,.45);
-    --accent:#0a84ff; --accent-soft:rgba(10,132,255,.20);
-    --green:#30d158; --green-soft:rgba(48,209,88,.18);
-    --orange:#ff9f0a; --orange-soft:rgba(255,159,10,.18);
-    --red:#ff453a; --red-soft:rgba(255,69,58,.16);
-    --input:rgba(255,255,255,.08);
-    --glow1:rgba(80,100,255,.20); --glow2:rgba(40,180,160,.16); --glow3:rgba(255,140,90,.12);
-    --sheet:rgba(38,38,44,.88);
-  }
-}
-:root[data-theme="dark"]{
-  --bg:#0b0d14; --text:#f5f5f7; --muted:#9a9aad; --faint:#6e6e7a;
-  --card:rgba(28,28,34,.58); --card-solid:#1c1c1e;
-  --border:rgba(255,255,255,.14); --border-soft:rgba(255,255,255,.12);
-  --shadow:0 10px 32px rgba(0,0,0,.45);
-  --accent:#0a84ff; --accent-soft:rgba(10,132,255,.20);
-  --green:#30d158; --green-soft:rgba(48,209,88,.18);
-  --orange:#ff9f0a; --orange-soft:rgba(255,159,10,.18);
-  --red:#ff453a; --red-soft:rgba(255,69,58,.16);
-  --input:rgba(255,255,255,.08);
-  --glow1:rgba(80,100,255,.20); --glow2:rgba(40,180,160,.16); --glow3:rgba(255,140,90,.12);
-  --sheet:rgba(38,38,44,.88);
-}
-*{box-sizing:border-box}
-html,body{margin:0;padding:0}
-body{
-  font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
-  background:var(--bg); color:var(--text); min-height:100vh;
-  -webkit-font-smoothing:antialiased;
-}
-body::before{
-  content:""; position:fixed; inset:0; z-index:-1; pointer-events:none;
-  background:
-    radial-gradient(560px 380px at 12% -4%, var(--glow1), transparent 70%),
-    radial-gradient(520px 360px at 88% 6%, var(--glow2), transparent 70%),
-    radial-gradient(640px 420px at 55% 110%, var(--glow3), transparent 70%);
-}
-.wrap{max-width:1060px; margin:0 auto; padding:18px 16px 48px}
-a{color:var(--accent); text-decoration:none}
-.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:12.5px}
-/* 顶栏 */
-.topbar{
-  position:sticky; top:12px; z-index:30;
-  display:flex; align-items:center; gap:12px; flex-wrap:wrap;
-  padding:10px 14px; border-radius:999px;
-  background:var(--card); border:1px solid var(--border);
-  backdrop-filter:blur(22px) saturate(1.5); -webkit-backdrop-filter:blur(22px) saturate(1.5);
-  box-shadow:var(--shadow);
-}
-.logo{width:34px; height:34px; border-radius:11px; flex:0 0 auto;
-  display:flex; align-items:center; justify-content:center;
-  font-weight:800; font-size:19px; color:#fff;
-  background:linear-gradient(135deg,#0a84ff,#5e5ce6);}
-.brand{font-weight:800; font-size:17px; letter-spacing:.2px}
-.brand small{display:block; font-weight:500; font-size:11.5px; color:var(--muted)}
-.spacer{flex:1}
-.seg{display:flex; background:var(--border-soft); border-radius:999px; padding:3px; gap:2px}
-.seg button{border:0; background:transparent; color:var(--muted); font-size:12.5px;
-  padding:6px 11px; border-radius:999px; cursor:pointer; white-space:nowrap}
-.seg button[aria-pressed="true"]{background:var(--card-solid); color:var(--text);
-  box-shadow:0 2px 8px rgba(0,0,0,.12)}
-.pill{font-size:12px; padding:5px 10px; border-radius:999px; background:var(--green-soft);
-  color:var(--green); font-weight:600; white-space:nowrap}
-.pill.off{background:var(--red-soft); color:var(--red)}
-/* 按钮 */
-.btn{border:1px solid var(--border-soft); background:var(--card); color:var(--text);
-  font-size:13.5px; padding:8px 14px; border-radius:999px; cursor:pointer;
-  backdrop-filter:blur(14px); -webkit-backdrop-filter:blur(14px)}
-.btn:hover{filter:brightness(1.04)}
-.btn:disabled{opacity:.5; cursor:wait}
-.btn.primary{background:var(--accent); border-color:transparent; color:#fff; font-weight:600}
-.btn.warn{background:var(--orange-soft); border-color:transparent; color:var(--orange); font-weight:600}
-.btn.danger{background:var(--red-soft); border-color:transparent; color:var(--red); font-weight:600}
-.btn.ghost{background:transparent}
-.btn.sm{padding:5px 11px; font-size:12.5px}
-.btnrow{display:flex; gap:8px; flex-wrap:wrap}
-/* 卡片 */
-.hero{padding:26px 6px 8px}
-.hero h1{margin:0 0 8px; font-size:clamp(24px,4.5vw,34px); letter-spacing:-.5px}
-.hero p{margin:0; color:var(--muted); font-size:14.5px; line-height:1.6; max-width:720px}
-.grid4{display:grid; grid-template-columns:repeat(4,1fr); gap:12px; margin:16px 0}
-@media (max-width:760px){ .grid4{grid-template-columns:repeat(2,1fr)} }
-.stat{padding:16px 18px; border-radius:22px; background:var(--card);
-  border:1px solid var(--border); box-shadow:var(--shadow);
-  backdrop-filter:blur(20px) saturate(1.4); -webkit-backdrop-filter:blur(20px) saturate(1.4)}
-.stat .k{font-size:12.5px; color:var(--muted); margin-bottom:6px}
-.stat .v{font-size:21px; font-weight:800; letter-spacing:-.3px}
-.stat .s{font-size:12px; color:var(--muted); margin-top:4px; line-height:1.5}
-.dot{display:inline-block; width:8px; height:8px; border-radius:50%; background:var(--green);
-  margin-right:6px; animation:pulse 2s infinite}
-@keyframes pulse{0%,100%{opacity:1}50%{opacity:.35}}
-.card{margin:14px 0; padding:20px; border-radius:24px; background:var(--card);
-  border:1px solid var(--border); box-shadow:var(--shadow);
-  backdrop-filter:blur(20px) saturate(1.4); -webkit-backdrop-filter:blur(20px) saturate(1.4)}
-.card h2{margin:0 0 4px; font-size:18px}
-.card .sub{color:var(--muted); font-size:13px; line-height:1.6; margin:0 0 14px}
-.card.lead{border:2px solid var(--accent-soft)}
-.tag{display:inline-block; font-size:11.5px; font-weight:700; padding:3px 9px;
-  border-radius:999px; background:var(--accent-soft); color:var(--accent); vertical-align:middle}
-.tag.green{background:var(--green-soft); color:var(--green)}
-.tag.orange{background:var(--orange-soft); color:var(--orange)}
-.tag.gray{background:var(--border-soft); color:var(--muted)}
-.tag.red{background:var(--red-soft); color:var(--red)}
-/* 账号行 */
-.arow{display:flex; gap:14px; align-items:flex-start; padding:15px 4px;
-  border-top:1px solid var(--border-soft); flex-wrap:wrap}
-.arow:first-of-type{border-top:0}
-.avatar{width:44px; height:44px; border-radius:50%; flex:0 0 auto;
-  display:flex; align-items:center; justify-content:center;
-  font-weight:800; font-size:17px; color:#fff;
-  background:linear-gradient(135deg,#5e5ce6,#bf5af2)}
-.avatar.lead{background:linear-gradient(135deg,#0a84ff,#30b0c7)}
-.avatar.idle{background:linear-gradient(135deg,#8e8e93,#636366)}
-.ainfo{flex:1; min-width:230px}
-.aname{font-weight:700; font-size:15.5px}
-.aname .tag{margin-left:6px}
-.ameta{color:var(--muted); font-size:12.5px; line-height:1.75; margin-top:3px; word-break:break-all}
-.akey{display:flex; align-items:center; gap:8px; margin-top:6px; flex-wrap:wrap;
-  font-size:13px}
-.akey code{font-family:ui-monospace,Menlo,Consolas,monospace; font-size:13px;
-  background:var(--border-soft); padding:4px 9px; border-radius:8px; cursor:pointer}
-.abtns{display:flex; gap:7px; flex-wrap:wrap; align-items:center}
-@media (max-width:560px){ .arow{flex-direction:column} .ainfo{min-width:0; width:100%}
-  .leader-actions{width:100%} .leader-actions .btn{flex:1 1 42%}
-  .leader-actions .btn.primary{flex:1 1 100%; padding:10px 18px; font-size:14px} }
-.result{font-size:12.5px; margin-top:8px; line-height:1.6}
-.result.ok{color:var(--green)} .result.bad{color:var(--red)}
-/* 表单 */
-.field{margin:0 0 12px}
-.field label{display:block; font-size:13px; font-weight:600; margin-bottom:6px}
-.field .hint{font-size:12px; color:var(--muted); margin-top:5px; line-height:1.6}
-input[type=text],input[type=password],textarea,select{
-  width:100%; padding:11px 13px; border-radius:14px; font-size:14px;
-  border:1px solid var(--border-soft); background:var(--input); color:var(--text);
-  font-family:inherit; outline:none}
-input:focus,textarea:focus,select:focus{border-color:var(--accent)}
-textarea{min-height:96px; resize:vertical; font-family:ui-monospace,Menlo,Consolas,monospace; font-size:12.5px}
-.note{font-size:12.5px; color:var(--red); line-height:1.6}
-.note.gray{color:var(--muted)}
-.hint-inline{font-size:12px; color:var(--muted); line-height:1.5}
-.steps{display:flex; gap:8px; flex-wrap:wrap; margin:0 0 14px}
-.step{flex:1; min-width:150px; font-size:12.5px; line-height:1.55; color:var(--muted);
-  background:var(--border-soft); border-radius:14px; padding:10px 12px}
-.step b{color:var(--accent); margin-right:4px}
-.fields2{display:grid; grid-template-columns:1fr 1fr; gap:0 12px}
-@media (max-width:760px){ .fields2{grid-template-columns:1fr} }
-/* 运行状态独立一行：桌面 4 项一排，手机 2×2 */
-.rungrid{display:grid; grid-template-columns:repeat(4,1fr); gap:10px 18px}
-@media (max-width:760px){ .rungrid{grid-template-columns:repeat(2,1fr)} }
-.runitem{display:flex; flex-direction:column; gap:2px}
-.runitem .k{font-size:12px; color:var(--muted)}
-.runitem .v{font-size:15px; font-weight:700}
-.runerr{grid-column:1 / -1; font-size:13px; color:var(--red)}
-/* 锚点弹窗：跟在触发按钮下面，点外面或按 Esc 关 */
-.banner{border-radius:16px; padding:14px 16px; margin:0 0 14px; background:var(--orange-soft); color:var(--text); font-size:14px; line-height:1.6; display:flex; gap:12px; align-items:center; flex-wrap:wrap}
-.popover{position:absolute; z-index:60; width:min(360px, calc(100vw - 16px)); max-height:86vh; overflow:auto;
-  background:var(--card-solid); border:1px solid var(--border); border-radius:18px;
-  box-shadow:0 16px 48px rgba(0,0,0,.28); padding:16px;
-  backdrop-filter:blur(24px) saturate(1.5); -webkit-backdrop-filter:blur(24px) saturate(1.5)}
-.pop-title{display:flex; align-items:center; justify-content:space-between;
-  font-size:15px; font-weight:800; margin-bottom:12px}
-.pop-x{border:0; background:var(--border-soft); color:var(--muted);
-  width:24px; height:24px; border-radius:50%; cursor:pointer; font-size:14px; line-height:1}
-.pop-btns{margin-top:14px}
-.kv{display:flex; justify-content:space-between; gap:10px; padding:9px 2px;
-  border-top:1px solid var(--border-soft); font-size:13.5px}
-.kv:first-of-type{border-top:0}
-.kv .k{color:var(--muted)} .kv .v{text-align:right; word-break:break-all}
-footer{color:var(--faint); font-size:12px; text-align:center; margin-top:26px; line-height:1.8}
-/* 弹窗 */
-.overlay{position:fixed; inset:0; z-index:50; background:rgba(0,0,0,.35);
-  display:none; align-items:flex-end; justify-content:center;
-  backdrop-filter:blur(4px); -webkit-backdrop-filter:blur(4px)}
-.overlay.open{display:flex}
-.sheet{width:min(560px,100%); max-height:86vh; overflow:auto;
-  background:var(--sheet); border:1px solid var(--border); border-radius:28px 28px 0 0;
-  padding:20px 20px calc(20px + env(safe-area-inset-bottom));
-  backdrop-filter:blur(28px) saturate(1.5); -webkit-backdrop-filter:blur(28px) saturate(1.5)}
-.sheet h3{margin:2px 0 12px; font-size:17px}
-.sheet .grab{width:38px; height:4px; border-radius:99px; background:var(--border-soft); margin:0 auto 14px}
-/* toast */
-#toasts{position:fixed; left:50%; bottom:26px; transform:translateX(-50%);
-  z-index:80; display:flex; flex-direction:column; gap:8px; align-items:center; pointer-events:none}
-.toast{background:var(--card-solid); color:var(--text); border:1px solid var(--border);
-  box-shadow:var(--shadow); border-radius:999px; padding:10px 18px; font-size:13.5px;
-  max-width:92vw; text-align:center}
-/* 技师卡片墙：宽屏 4 列，中屏 3 列，平板 2 列，手机 1 列 */
-.toolbar{display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin:0 0 14px}
-.toolbar input[type=text]{flex:1; min-width:180px}
-.toolbar select{width:auto; min-width:130px}
-.wgrid{display:grid; grid-template-columns:repeat(4,1fr); gap:12px}
-@media (max-width:1100px){ .wgrid{grid-template-columns:repeat(3,1fr)} }
-@media (max-width:860px){ .wgrid{grid-template-columns:repeat(2,1fr)} }
-@media (max-width:560px){ .wgrid{grid-template-columns:1fr} }
-.wcard{padding:16px 16px 14px; border-radius:20px; background:var(--card);
-  border:1px solid var(--border); box-shadow:var(--shadow);
-  backdrop-filter:blur(20px) saturate(1.4); -webkit-backdrop-filter:blur(20px) saturate(1.4)}
-.wcard .whead{display:flex; gap:10px; align-items:flex-start}
-.wcard .avatar{width:38px; height:38px; font-size:15px}
-.wcard .ainfo{min-width:0}
-.wcard .wname{font-weight:700; font-size:15px; line-height:1.35}
-.wcard .wname .tag{margin-left:4px}
-.wcard .wmeta{color:var(--muted); font-size:12.5px; line-height:1.7; margin-top:8px; word-break:break-all}
-.wcard .abtns{margin-top:10px}
-/* 内嵌登录直播画面 */
-.loginshot{margin-top:12px; border-radius:16px; overflow:hidden; border:1px solid var(--border-soft);
-  background:#000; outline:none}
-.loginshot:focus{border-color:var(--accent)}
-.loginshot img{display:block; width:100%; height:auto; cursor:crosshair}
-/* 移动端打字转发框: 真 input 才能调起软键盘; 16px 防 iOS 聚焦自动缩放 */
-.login-typebar{margin-top:10px}
-.login-typebar input{font-size:16px}
-.hidden{display:none !important}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <div class="topbar">
-    <div class="logo">m</div>
-    <div class="brand">musehub<small>容器管理后台 · 派单服务</small></div>
-    <div class="spacer"></div>
-    <div class="seg" role="group" aria-label="外观模式">
-      <button data-theme-btn="auto" aria-pressed="true">跟随系统</button>
-      <button data-theme-btn="light" aria-pressed="false">浅色</button>
-      <button data-theme-btn="dark" aria-pressed="false">深色</button>
-    </div>
-    <span class="pill off" id="keyPill">未登录</span>
-    <button class="btn sm" id="refreshBtn" type="button">↻ 刷新</button>
-    <button class="btn sm hidden" id="settingsBtn" type="button" title="账号设置">⚙️</button>
-    <button class="btn sm ghost hidden" id="logoutBtn" type="button">退出</button>
-  </div>
-
-  <div class="hero">
-    <p>领队、技师、代理、Key 都在这一个页面里。上传 Key 只认每位技师专属 Key（只存哈希、页面不显示明文）；发送 Key 跟着领队走。页面永不显示 Key 明文。</p>
-  </div>
-
-  <div class="card hidden" id="keyGate">
-    <h2>登录管理后台</h2>
-    <p class="sub">用后台账号登录（默认账号 admin / 密码 admin，第一次登录后必须改掉默认密码才能继续）。登录成功后本次会话不用再输。</p>
-    <div class="field">
-      <label for="loginUser">用户名</label>
-      <input type="text" id="loginUser" placeholder="admin" autocomplete="username">
-    </div>
-    <div class="field">
-      <label for="loginPass">密码</label>
-      <input type="password" id="loginPass" placeholder="密码" autocomplete="current-password">
-    </div>
-    <div class="btnrow">
-      <button class="btn primary" id="keyGoBtn" type="button">登录</button>
-    </div>
-    <div class="result bad hidden" id="keyErr"></div>
-  </div>
-
-  <div id="main" class="hidden">
-    <div class="banner hidden" id="mustChangeBanner"><span>⚠️ 当前仍是默认口令，请先改掉后台密码（10–64 字）再继续使用。</span><button class="btn sm primary" id="mustChangeBtn" type="button">立即改密</button></div>
-    <div class="grid4">
-      <div class="stat"><div class="k">服务状态</div><div class="v" id="stService">—</div><div class="s" id="stServiceSub">—</div></div>
-      <div class="stat"><div class="k">账号</div><div class="v" id="stAccounts">—</div><div class="s" id="stAccountsSub">—</div></div>
-      <div class="stat"><div class="k">浏览器</div><div class="v" id="stBrowser">—</div><div class="s" id="stBrowserSub">—</div></div>
-      <div class="stat"><div class="k">发送 Key · 领队</div><div class="v mono" id="stSendKey" style="font-size:16px">—</div><div class="s" id="stSendKeySub">—</div></div>
-    </div>
-
-    <div class="card" id="runCard">
-      <h2>运行状态</h2>
-      <div class="rungrid" id="runBody"></div>
-    </div>
-
-    <div class="card" id="accessCard">
-      <h2>公网地址设置</h2>
-      <p class="sub">技师/领队只经这个公网 HTTPS 地址回连。保存后新安装单立即按新地址生成。</p>
-      <div class="fields2">
-        <div class="field">
-          <label for="accessPublicUrl">公网地址（必填，https）</label>
-          <input type="text" id="accessPublicUrl" placeholder="https://你的域名:高位端口" autocomplete="off">
-          <div class="hint" id="accessEffective">当前生效：—</div>
-        </div>
-      </div>
-      <p class="note gray">公网直连需先在 Lucky 里做反向代理：只放行 API 路径（派单/上传/回单/入编/领队兑换等），后台页面与 /admin 接口不公开；防火墙只放行 Lucky 的端口，musehub 本身端口不要直接暴露公网。上传只认技师专属 Key。</p>
-      <div class="btnrow">
-        <button class="btn primary" id="accessSaveBtn" type="button">保存公网地址</button>
-      </div>
-      <div class="result hidden" id="accessResult"></div>
-    </div>
-
-    <div class="card lead" id="leaderCard">
-      <h2>领队账号 <span class="tag">只有一位</span></h2>
-      <p class="sub">在这里加的账号就是领队，位置决定身份。添加/设为领队后会自动派领队安装单，领队凭一次性口令拉配置包与发送 Key，装完确认后状态变「已配置」。存量领队不会自动收到安装单，需要时点「重派领队安装单」。</p>
-      <div id="leaderBody"></div>
-    </div>
-
-    <div class="card" id="workersCard">
-      <h2>技师列表 <span class="tag green" id="workersCount"></span></h2>
-      <p class="sub">账号、状态、代理、Key 都在同一张卡片上。上传 Key 只认每位技师专属 Key，卡片上可轮换专属 Key。代理分组用“最小时延优先”，不做负载均衡。</p>
-      <div class="toolbar">
-        <input type="text" id="workerSearch" placeholder="搜名字 / 账号 / 代理" autocomplete="off">
-        <select id="workerStatusFilter">
-          <option value="">全部状态</option>
-          <option value="工作中">工作中</option>
-          <option value="待命">待命</option>
-          <option value="离线">离线</option>
-          <option value="未入编">未入编</option>
-        </select>
-        <span class="hint-inline" id="uploadKeyBar"></span>
-      </div>
-      <div class="wgrid" id="workersBody"></div>
-      <h2 style="margin-top:22px">未入编账号 <span class="tag orange" id="unboardedCount"></span></h2>
-      <p class="sub">用网页登录添加的账号会显示在这里。点一下就能设成技师，不用重新登录。</p>
-      <div class="wgrid" id="unboardedBody"></div>
-    </div>
-
-    <div class="card" id="loginCard">
-      <h2>添加账号 · 网页登录</h2>
-      <p class="sub">加账号就是加技师，同一个动作，没有单独的“添加技师”按钮。不用再复制 cookie。</p>
-      <div class="steps">
-        <div class="step"><b>1</b>填账号标签、选身份</div>
-        <div class="step"><b>2</b>点“开始网页登录”，后台在 NAS 上打开 muse.ai 登录页</div>
-        <div class="step"><b>3</b>在下面的直播画面里直接登录</div>
-        <div class="step"><b>4</b>登上后自动保存验证；设为技师后自动派安装单，技师凭一次性口令取自己的专属上传 Key</div>
-      </div>
-      <div class="fields2">
-        <div class="field">
-          <label for="labelInput">账号标签</label>
-          <input type="text" id="labelInput" placeholder="例如 muse-03" autocomplete="off">
-        </div>
-        <div class="field">
-          <label for="roleInput">身份</label>
-          <select id="roleInput">
-            <option value="worker">技师账号（专属上传 Key，安装单口令兑换）</option>
-            <option value="leader">领队账号</option>
-            <option value="none">仅添加账号（不设身份）</option>
-          </select>
-        </div>
-      </div>
-      <div class="field hidden" id="workerNameField">
-        <label for="workerNameInput">技师名字</label>
-        <input type="text" id="workerNameInput" placeholder="例如 88号技师" autocomplete="off">
-        <div class="hint">不填就用账号标签当名字。名字和账号标签是分开的，靠账号 ID 关联，改一边不影响另一边。</div>
-      </div>
-      <div class="btnrow">
-        <button class="btn primary" id="loginStartBtn" type="button">开始网页登录</button>
-        <button class="btn" id="loginLinkBtn" type="button">生成一次性登录链接</button>
-        <button class="btn hidden" id="loginLinkRevokeBtn" type="button">撤销未使用的链接</button>
-      </div>
-      <p class="sub hidden" id="loginLinkStatus"></p>
-      <div class="result hidden" id="loginResult"></div>
-      <div class="hidden" id="loginView">
-        <p class="sub" id="loginStatus" style="margin-top:12px">正在打开 muse.ai 登录页…</p>
-        <div class="loginshot" id="loginShotBox" tabindex="0"><img id="loginShot" alt="登录画面"></div>
-        <div class="login-typebar"><input type="text" id="loginTypeInput" inputmode="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="enter" placeholder="点画面里的输入框后，在这里打字（手机点这里调键盘）" aria-label="登录输入转发"></div>
-        <p class="hint-inline" id="loginFocusHint">还没点中输入框，请点一下画面里的输入框再打字</p>
-        <div class="btnrow" style="margin-top:10px">
-          <button class="btn danger" id="loginCancelBtn" type="button">取消登录</button>
-        </div>
-        <p class="hint-inline">点画面里的输入框，再在下方输入框打字（电脑也可直接打字）；点按钮用鼠标点。输入会立即转发到登录画面并清空，密码框自动掩码、不保留。一次只能登一个账号。</p>
-      </div>
-      <p class="note gray" style="margin-top:10px">登上后自动测试登录状态；登录态存在这个账号自己的浏览器 profile 里。10 分钟没登上会自动关闭。</p>
-    </div>
-
-    <footer>musehub · 派单 / 上传 / 回单。Key 永不以明文显示。<br>
-    可选扩展（任务列表、成品库、自定义流程）按需在主 Muse 里另做，不强求。</footer>
-  </div>
-</div>
-
-<div class="overlay" id="overlay"><div class="sheet" role="dialog" aria-modal="true">
-  <div class="grab"></div>
-  <h3 id="sheetTitle"></h3>
-  <div id="sheetBody"></div>
-  <div class="btnrow" id="sheetBtns" style="margin-top:16px"></div>
-</div></div>
-<div id="toasts"></div>
-
+:root{--bg:#f4f4f7;--card:#fff;--text:#1c1c22;--muted:#8a8a96;
+--border:#e6e6ee;--input-border:#d8d8e2;--label:#555;--btn:#17171d;
+--btn-text:#fff;color-scheme:light}
+html[data-theme="dark"]{--bg:#0b0d14;--card:#1c1c22;--text:#f5f5f7;
+--muted:#9a9aad;--border:rgba(255,255,255,.14);
+--input-border:rgba(255,255,255,.22);--label:#c7c7d1;--btn:#f5f5f7;
+--btn-text:#17171d;color-scheme:dark}
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;
+background:var(--bg);color:var(--text);display:flex;min-height:100dvh;align-items:center;justify-content:center;padding:20px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:18px;padding:30px 24px 26px;width:min(380px,100%);
+box-shadow:0 10px 34px rgba(20,20,40,.08)}.head{text-align:center;margin-bottom:20px}
+.head img{width:72px;height:72px;border-radius:18px;display:block;margin:0 auto 12px;
+box-shadow:0 6px 20px rgba(60,80,220,.18)}
+h1{font-size:20px;margin:0 0 4px}.sub{color:var(--muted);font-size:13px;margin:0}
+label{display:block;font-size:13px;color:var(--label);margin:12px 0 5px}
+input{width:100%;min-height:48px;border:1px solid var(--input-border);border-radius:12px;padding:10px 13px;font-size:16px;background:var(--card);color:var(--text)}
+button{width:100%;min-height:50px;margin-top:18px;border:0;border-radius:13px;background:var(--btn);color:var(--btn-text);
+font-size:16px;font-weight:600;cursor:pointer}button:disabled{opacity:.55}
+.err{color:#b3261e;font-size:13px;min-height:18px;margin-top:10px}
+</style></head><body>
+<div class="card"><div class="head"><img src="__ICON_DATA_URI__" alt="">
+<h1>musehub</h1><p class="sub">登录后进入 musehub。</p></div>
+<label>用户名<input id="u" autocomplete="username"></label>
+<label>密码<input id="p" type="password" autocomplete="current-password"></label>
+<button id="go" type="button">登录</button>
+<div class="err" id="err"></div></div>
 <script>
-const $ = s => document.querySelector(s);
-const $$ = s => Array.from(document.querySelectorAll(s));
-let SESSION = localStorage.getItem('musehub-admin-session') || '';
-let DATA = {status:null, accounts:[], workers:[], leader:null, access:null};
-let MUST_CHANGE = false;
-let ACCESS_DIRTY = false;
-let PROXY_TEST = {}; // wid -> {ok, text, at}：代理测试结果常驻，直到下次测试或点 × 关闭
-
-function esc(s){ return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
-function toast(msg){
-  const t = document.createElement('div');
-  t.className = 'toast'; t.textContent = msg;
-  $('#toasts').appendChild(t);
-  setTimeout(() => t.remove(), 3200);
+const MH_THEME_LABEL = {system:'◐ 系统', light:'☀ 浅色', dark:'☾ 深色'};
+function mhApplyTheme(){
+  let m = 'system';
+  try{ m = localStorage.getItem('musehub-theme') || 'system'; }catch(e){}
+  if(m !== 'light' && m !== 'dark') m = 'system';
+  const dark = m === 'dark' || (m === 'system' && window.matchMedia &&
+    matchMedia('(prefers-color-scheme: dark)').matches);
+  document.documentElement.dataset.themeMode = m;
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
 }
-async function api(path, opts){
-  opts = opts || {};
-  const res = await fetch(path, Object.assign({headers:{
-    'Authorization': 'Bearer ' + SESSION, 'Content-Type': 'application/json'
-  }}, opts));
-  if(res.status === 401){
-    SESSION = ''; localStorage.removeItem('musehub-admin-session');
-    showGate('登录已过期，请重新登录'); throw new Error('unauthorized');
-  }
-  let data = {};
-  try{ data = await res.json(); }catch(e){}
-  if(res.status === 403 && data && data.must_change_password){
-    showMustChange();
-    throw new Error(data.detail || '请先改掉默认密码');
-  }
-  if(!res.ok) throw new Error((data && data.detail) || ('HTTP ' + res.status));
-  return data;
-}
-async function copyText(t){
-  try{ await navigator.clipboard.writeText(t); return true; }
-  catch(e){
-    try{
-      const ta = document.createElement('textarea');
-      ta.value = t; ta.style.position = 'fixed'; ta.style.opacity = '0';
-      document.body.appendChild(ta); ta.select();
-      const ok = document.execCommand('copy'); ta.remove(); return ok;
-    }catch(e2){ return false; }
-  }
-}
-/* ---- 外观：跟随系统 / 浅色 / 深色（默认跟随系统，存 localStorage） ---- */
-function setTheme(mode){
-  if(mode === 'dark') document.documentElement.setAttribute('data-theme','dark');
-  else if(mode === 'light') document.documentElement.setAttribute('data-theme','light');
-  else document.documentElement.removeAttribute('data-theme');
-  localStorage.setItem('musehub-admin-theme', mode);
-  $$('[data-theme-btn]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.themeBtn === mode)));
-}
-$$('[data-theme-btn]').forEach(b => b.addEventListener('click', () => {
-  setTheme(b.dataset.themeBtn);
-  if(b.dataset.themeBtn !== 'auto') toast('已切换' + b.textContent);
-}));
-setTheme(localStorage.getItem('musehub-admin-theme') || 'auto');
-/* ---- 登录（用户名+密码） ---- */
-function showGate(msg){
-  $('#main').classList.add('hidden');
-  $('#keyGate').classList.remove('hidden');
-  $('#keyPill').textContent = '未登录';
-  $('#keyPill').classList.add('off');
-  $('#logoutBtn').classList.add('hidden');
-  $('#settingsBtn').classList.add('hidden');
-  if(msg){ const e = $('#keyErr'); e.textContent = msg; e.classList.remove('hidden'); }
-}
-function showMustChange(){
-  MUST_CHANGE = true;
-  enterMain();
-  $('#mustChangeBanner').classList.remove('hidden');
-  openCredentials($('#settingsBtn'));
-}
-function enterMain(){
-  $('#keyGate').classList.add('hidden');
-  $('#main').classList.remove('hidden');
-  $('#keyPill').textContent = '已登录';
-  $('#keyPill').classList.remove('off');
-  $('#logoutBtn').classList.remove('hidden');
-  $('#settingsBtn').classList.remove('hidden');
-}
-async function doLogin(){
-  const user = $('#loginUser').value.trim();
-  const pass = $('#loginPass').value;
-  const err = $('#keyErr');
-  if(!user || !pass){ err.textContent = '请把用户名和密码都填上'; err.classList.remove('hidden'); return; }
-  err.classList.add('hidden');
+if(window.matchMedia)
+  matchMedia('(prefers-color-scheme: dark)')
+    .addEventListener('change', mhApplyTheme);
+mhApplyTheme();
+const KEY = 'musehub-admin-session';
+async function go(){
+  const btn = document.getElementById('go');
+  const err = document.getElementById('err');
+  btn.disabled = true; err.textContent = '';
   try{
-    const res = await fetch('/admin/api/login', {method:'POST',
+    const r = await fetch('/admin/api/login', {method:'POST',
       headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({username: user, password: pass})});
-    let data = {};
-    try{ data = await res.json(); }catch(e){}
-    if(!res.ok) throw new Error((data && data.detail) || ('HTTP ' + res.status));
-    SESSION = data.token; localStorage.setItem('musehub-admin-session', SESSION);
-    $('#loginPass').value = '';
-    if(data.must_change_password){ showMustChange(); return; }
-    MUST_CHANGE = false;
-    $('#mustChangeBanner').classList.add('hidden');
-    await loadAll();
-    enterMain();
-  }catch(e){
-    SESSION = ''; localStorage.removeItem('musehub-admin-session');
-    err.textContent = e.message === '用户名或密码不对' ? '用户名或密码不对' : ('登录失败：' + e.message);
-    err.classList.remove('hidden');
-  }
+      body: JSON.stringify({
+        username: document.getElementById('u').value.trim(),
+        password: document.getElementById('p').value})});
+    const d = await r.json().catch(() => ({}));
+    if(!r.ok) throw new Error(d.detail || ('登录失败 ' + r.status));
+    localStorage.setItem(KEY, d.token);
+    location.href = d.must_change_password
+      ? '/admin/settings?must_change=1'
+      : '/admin/chats';
+  }catch(e){ err.textContent = e.message; btn.disabled = false; }
 }
-async function doLogout(){
-  try{ await api('/admin/api/logout', {method:'POST', body:'{}'}); }catch(e){}
-  SESSION = ''; localStorage.removeItem('musehub-admin-session');
-  showGate('');
-  toast('已退出');
-}
-$('#keyGoBtn').addEventListener('click', doLogin);
-$('#loginPass').addEventListener('keydown', e => { if(e.key === 'Enter') doLogin(); });
-$('#loginUser').addEventListener('keydown', e => { if(e.key === 'Enter') doLogin(); });
-$('#logoutBtn').addEventListener('click', doLogout);
-$('#refreshBtn').addEventListener('click', () => loadAll().catch(()=>{}).then(()=>toast('已刷新')));
-$('#roleInput').addEventListener('change', () => {
-  $('#workerNameField').classList.toggle('hidden', $('#roleInput').value !== 'worker');
+document.getElementById('go').addEventListener('click', go);
+document.getElementById('p').addEventListener('keydown', e => {
+  if(e.key === 'Enter') go();
 });
-/* ---- 数据加载与渲染 ---- */
-async function loadAll(){
-  const [st, acc, wk, ld, ac] = await Promise.all([
-    api('/admin/api/status'),
-    api('/admin/api/accounts'),
-    api('/admin/api/workers'),
-    api('/admin/api/leader'),
-    api('/admin/api/access'),
-  ]);
-  DATA.status = st; DATA.accounts = acc.accounts; DATA.workers = wk.workers; DATA.leader = ld.leader; DATA.access = ac;
-  if(st.must_change_password){ showMustChange(); return; }
-  renderAll();
-  refreshLoginLinkStatus().catch(() => {});
-}
-function renderAccess(){
-  const ac = DATA.access;
-  if(!ac) return;
-  if(!ACCESS_DIRTY){
-    $('#accessPublicUrl').value = ac.public_url || '';
-  }
-  $('#accessEffective').textContent = '当前生效：公网直连 ' + (ac.effective_url || '未配置') + ' · 无代理';
-}
-async function saveAccess(){
-  const res = $('#accessResult');
+(async () => {
+  const t = localStorage.getItem(KEY);
+  if(!t) return;
   try{
-    const r = await api('/admin/api/access', {method:'POST', body: JSON.stringify({
-      public_url: $('#accessPublicUrl').value.trim()})});
-    DATA.access = r; ACCESS_DIRTY = false; renderAccess();
-    res.textContent = '✓ 已保存，新安装单将按公网直连生成（生效地址：' + (r.effective_url || '未配置') + '）';
-    res.className = 'result ok'; res.classList.remove('hidden');
-    toast('公网地址已保存');
-  }catch(e){
-    res.textContent = '✗ 保存失败：' + e.message; res.className = 'result bad'; res.classList.remove('hidden');
-  }
-}
-function statusTag(s){
-  // 状态只有三态, 由系统自动算, 不让手动改: 工作中/待命/离线。
-  return {'待命':'green','工作中':'orange','离线':'red'}[s] || 'gray';
-}
-function renderAll(){
-  const st = DATA.status;
-  $('#stService').innerHTML = st.status === 'ok' ? '<span class="dot"></span>正常' : (st.status === 'starting' ? '启动中' : '异常');
-  $('#stServiceSub').textContent = '';
-  $('#stAccounts').textContent = st.accounts_count + ' 个已导入';
-  $('#stAccountsSub').textContent = '1 领队 + ' + st.workers_count + ' 技师 · ' + st.unboarded_count + ' 未入编';
-  $('#stBrowser').textContent = st.browser.up ? '运行中' : '未启动';
-  $('#stBrowserSub').textContent = st.browser.up ? 'Chromium · 按需附着页面' : '派单时自动启动';
-  $('#stSendKey').textContent = st.send_key.masked;
-  $('#stSendKeySub').textContent = '来源：' + (st.send_key.source === 'file' ? 'NAS key 文件' : '环境变量');
-  renderLeader(); renderWorkers(); renderRun(); renderAccess();
-}
-function renderLeader(){
-  const ld = DATA.leader;
-  const acc = ld.account;
-  const el = $('#leaderBody');
-  el.innerHTML =
-    '<div class="arow"><div class="avatar lead">领</div><div class="ainfo">' +
-    '<div class="aname">' + esc(ld.label) + ' <span class="tag">领队</span>' +
-    (acc ? ' <span class="tag green">已关联账号</span>' : ' <span class="tag gray">未关联账号</span>') +
-    ' <span class="tag ' + ({'configured':'green','install_dispatched':'orange','failed':'red'}[ld.config_status] || 'gray') + '">' + esc(ld.config_status_label || '未配置') + '</span></div>' +
-    (ld.config_detail ? '<div class="ameta">' + esc(ld.config_detail) + (ld.package_version ? ' · 包版本 ' + esc(ld.package_version) : '') + '</div>' : '') +
-    (ld.package_available === false ? '<div class="ameta">领队配置包缺失：' + esc(ld.package_detail || '代码目录 leader/ 下没有文件') + '</div>' : '') +
-    '<div class="ameta">' + (acc ? ('账号 ' + esc(acc.label) + ' · 来源 ' + esc(acc.source) + ' · ' + (acc.enabled ? '已启用' : '已停用')) : '未关联账号：先点「更换领队」选已导入账号，或在下方用网页登录添加领队账号（添加后自动派单），关联后才能派安装单') + ' · 不走代理（领队直连）</div>' +
-    '<div class="akey">发送 Key <code title="点按复制">' + esc(ld.send_key_masked) + '</code>' +
-    '<button class="btn sm" data-act="copy-send">复制</button>' +
-    '<span class="tag gray">来源：' + (ld.send_key_source === 'file' ? 'NAS key 文件' : '环境变量') + '</span></div>' +
-    '<div class="result" id="res-leader"></div>' +
-    '</div><div class="abtns leader-actions">' +
-    '<button class="btn primary" data-act="send-leader-install">重派领队安装单</button>' +
-    (acc ? '<button class="btn sm" data-act="test-leader">测试</button>'
-         : '<span class="hint-inline">未关联账号，关联后才能派送（点按钮看说明）</span>') +
-    '<button class="btn sm warn" data-act="rotate-send">轮换</button>' +
-    '<span class="hint-inline">只有 key 泄露、技师离队时才需要轮换，平时不用动。</span>' +
-    '<button class="btn sm" data-act="edit-leader">编辑</button>' +
-    '<button class="btn sm" data-act="change-leader">更换领队</button>' +
-    '</div></div>';
-  el.querySelector('[data-act="copy-send"]').addEventListener('click', async () => {
-    try{ const d = await api('/admin/api/send-key'); (await copyText(d.key)) ? toast('发送 Key 已复制') : toast('复制失败，请手动复制'); }
-    catch(e){ toast('复制失败：' + e.message); }
-  });
-  const t = el.querySelector('[data-act="test-leader"]');
-  if(t) t.addEventListener('click', () => testLeader(t));
-  const si = el.querySelector('[data-act="send-leader-install"]');
-  if(si) si.addEventListener('click', async () => {
-    const setRes = (ok, msg) => { const r = document.getElementById('res-leader');
-      if(r){ r.className = 'result ' + (ok ? 'ok' : 'bad'); r.textContent = msg; } };
-    if(!acc){
-      const msg = ld.send_install_hint || '领队未关联账号，关联后才能派安装单';
-      setRes(false, msg); toast(msg); return;
-    }
-    if(ld.config_status === 'configured' &&
-       !confirm('领队已配置。重派会生成新口令（旧口令作废）并重新派安装单，确定重派？')) return;
-    si.disabled = true; si.textContent = '派单中…';
-    setRes(true, '正在派送领队安装单…');
-    let ok = false, msg = '';
-    try{
-      const r = await api('/admin/api/leader/send-install', {method:'POST', body:'{}'});
-      const reason = (r.install && r.install.reason) || '';
-      ok = !!(r.install && r.install.dispatched);
-      msg = ok ? '领队安装单已派，派送中；送达后状态为「安装单已派」，领队装完确认后变「已配置」'
-        : '未派送：' + ({already_dispatching:'正在派送中，请稍候再看状态',
-            already_configured:'领队已配置', not_leader:'当前领队已变更，请刷新后重试',
-            no_account:'领队未关联账号，关联后才能派送',
-            package_missing:'领队配置包缺失，补齐配置包后再重派',
-            unavailable:'派单功能不可用（服务未就绪）'}[reason] || reason || '未知原因');
-    }catch(e){ msg = '重派失败：' + e.message; }
-    await loadAll().catch(()=>{});
-    setRes(ok, msg); toast(msg);
-  });
-  el.querySelector('[data-act="rotate-send"]').addEventListener('click', rotateSendKey);
-  el.querySelector('[data-act="edit-leader"]').addEventListener('click', e => editLeader(e.currentTarget));
-  el.querySelector('[data-act="change-leader"]').addEventListener('click', e => changeLeader(e.currentTarget));
-}
-function workerCard(w){
-  const proxy = w.proxy || null;
-  const proxyLine = proxy ? ('代理 ' + esc(proxy.server) + (w.proxy_test && w.proxy_test.ok ? (' · 出口 ' + esc(w.proxy_test.exit_ip || '—')) : ' · 未测试')) : '直连（未配代理）';
-  const sess = w.session_present === false ? '<span class="tag red">会话缺失</span>' : '<span class="tag green">已登录</span>';
-  return '<div class="wcard"><div class="whead"><div class="avatar">' + esc(String(w.id).slice(0,2)) + '</div><div class="ainfo">' +
-    '<div class="wname">' + esc(w.label) + ' <span class="tag ' + statusTag(w.status) + '">' + esc(w.status) + '</span> ' + sess + '</div>' +
-    '<div class="wmeta">账号 ' + esc(w.account_label || w.label) + (w.account_source ? ' · 来源 ' + esc(w.account_source) : '') + (w.in_flight ? ' · 在途 ' + w.in_flight + ' 单' : '') + '</div>' +
-    '<div class="wmeta">' + proxyLine + '</div>' +
-    '<div class="akey">上传 Key <code>' + esc(w.upload_key_masked) + '</code>' +
-    ({'worker':'<span class="tag green">专属 Key</span>','worker-legacy':'<span class="tag orange">专属 Key（旧明文）</span>','none':'<span class="tag orange">未设置</span>'}[w.upload_key_scope] || '<span class="tag orange">未设置</span>') + '</div>' +
-    '<div class="result" id="res-' + esc(w.id) + '"></div>' +
-    '</div></div><div class="abtns">' +
-    '<button class="btn sm" data-act="test" data-wid="' + esc(w.id) + '">测试</button>' +
-    '<button class="btn sm" data-act="test-proxy" data-wid="' + esc(w.id) + '">测试代理</button>' +
-    (w.installed ? '<span class="tag green">已装好</span>' : '<button class="btn sm" data-act="send-install" data-wid="' + esc(w.id) + '">重派安装单</button>') +
-    '<button class="btn sm" data-act="edit" data-wid="' + esc(w.id) + '">编辑</button>' +
-    '<button class="btn sm warn" data-act="rotate-key" data-wid="' + esc(w.id) + '">' + (w.upload_key_scope === 'worker' ? '轮换专属 Key' : '生成专属 Key') + '</button>' +
-    '<button class="btn sm danger" data-act="remove" data-wid="' + esc(w.id) + '">移除</button>' +
-    '</div><div class="hint-inline" style="margin-top:8px">' + '专属 Key 只存哈希、页面不显示明文；轮换后需重派安装单让技师凭口令取新 Key。只有 key 泄露、技师离队时才需要轮换。' + '</div>' +
-    (w.installed ? '' : '<div class="hint-inline" style="margin-top:8px">还没装好？安装单被安全检查拦住时按顺序处理：① 号主在该技师对话里本人确认后让他继续；② 还不行就重置该对话，再点「重派安装单」（新口令，旧的作废）；③ 仍装不上自检 hook，可先接受无 hook，用一单真实任务证明回单/传文件链路；④ 还不行就「移除」这位技师（账号变回未入编）或删账号后重新添加入编。不要改措辞反复试探安全检查。</div>') +
-    '</div>';
-}
-function unboardedCard(a){
-  return '<div class="wcard"><div class="whead"><div class="avatar idle">' + esc(String(a.label).slice(0,1)) + '</div><div class="ainfo">' +
-    '<div class="wname">' + esc(a.label) + ' <span class="tag orange">未入编</span> <span class="tag gray">来源 ' + esc(a.source) + '</span></div>' +
-    '<div class="wmeta">账号 ID ' + esc(a.id) + ' · ' + (a.enabled ? '已启用' : '已停用') + '</div>' +
-    '</div></div><div class="abtns">' +
-    '<button class="btn sm primary" data-act="onboard" data-aid="' + esc(a.id) + '">设为技师</button>' +
-    '<button class="btn sm" data-act="mk-leader" data-aid="' + esc(a.id) + '">设为领队</button>' +
-    (a.source === 'musehub' ? '<button class="btn sm danger" data-act="del-acc" data-aid="' + esc(a.id) + '">删除账号</button>' : '') +
-    '</div></div>';
-}
-const STATUS_ORDER = {'工作中':0, '待命':1, '离线':2};
-function renderWorkers(){
-  const body = $('#workersBody');
-  $('#workersCount').textContent = DATA.workers.length + ' 人';
-  $('#uploadKeyBar').textContent = '只认专属 Key（卡片上轮换）';
-  const q = ($('#workerSearch').value || '').trim().toLowerCase();
-  const f = $('#workerStatusFilter').value;
-  const matchQ = w => !q || [w.label, w.account_label, (w.proxy && w.proxy.server) || ''].join(' ').toLowerCase().indexOf(q) !== -1;
-  let list = DATA.workers.slice();
-  if(f && f !== '未入编') list = list.filter(w => w.status === f);
-  if(f === '未入编') list = [];
-  list = list.filter(matchQ);
-  list.sort((a, b) => (STATUS_ORDER[a.status] ?? 9) - (STATUS_ORDER[b.status] ?? 9) || String(a.label).localeCompare(String(b.label), 'zh'));
-  body.innerHTML = list.length ? list.map(workerCard).join('') : (DATA.workers.length ? '<p class="sub">没有符合筛选的技师。</p>' : '<p class="sub">还没有技师，在下面用网页登录添加账号，设成技师即可。</p>');
-  body.querySelectorAll('[data-act="test"]').forEach(b => b.addEventListener('click', () => testWorker(b.dataset.wid, b)));
-  body.querySelectorAll('[data-act="test-proxy"]').forEach(b => b.addEventListener('click', () => testProxy(b.dataset.wid, b)));
-  body.querySelectorAll('[data-act="send-install"]').forEach(b => b.addEventListener('click', () => sendInstall(b.dataset.wid, b)));
-  body.querySelectorAll('[data-act="edit"]').forEach(b => b.addEventListener('click', e => editWorker(b.dataset.wid, e.currentTarget)));
-  body.querySelectorAll('[data-act="rotate-key"]').forEach(b => b.addEventListener('click', () => rotateWorkerUploadKey(b.dataset.wid)));
-  body.querySelectorAll('[data-act="remove"]').forEach(b => b.addEventListener('click', () => removeWorker(b.dataset.wid)));
-  Object.keys(PROXY_TEST).forEach(applyProxyTest);
-  const un = DATA.accounts.filter(a => !a.onboarded);
-  $('#unboardedCount').textContent = un.length + ' 个';
-  const ub = $('#unboardedBody');
-  const unList = (f === '' || f === '未入编') ? un.filter(a => !q || (a.label + ' ' + a.id).toLowerCase().indexOf(q) !== -1) : [];
-  ub.innerHTML = unList.length ? unList.map(unboardedCard).join('') : (un.length ? '<p class="sub">没有符合筛选的未入编账号。</p>' : '<p class="sub">没有未入编的账号。</p>');
-  ub.querySelectorAll('[data-act="onboard"]').forEach(b => b.addEventListener('click', e => onboardAccount(b.dataset.aid, e.currentTarget)));
-  ub.querySelectorAll('[data-act="mk-leader"]').forEach(b => b.addEventListener('click', () => setLeaderByAccount(b.dataset.aid)));
-  ub.querySelectorAll('[data-act="del-acc"]').forEach(b => b.addEventListener('click', () => deleteAccount(b.dataset.aid)));
-}
-function renderRun(){
-  const st = DATA.status;
-  $('#runBody').innerHTML =
-    '<div class="runitem"><span class="k">sender 健康</span><span class="v">' + (st.status === 'ok' ? '正常' : esc(st.status)) + '</span></div>' +
-    '<div class="runitem"><span class="k">回单队列</span><span class="v">待处理 ' + st.reports_queued + '</span></div>' +
-    '<div class="runitem"><span class="k">累计派单</span><span class="v">已完成 ' + st.sends.ok + ' / 共 ' + st.sends.total + '</span></div>' +
-    '<div class="runitem"><span class="k">运行时间</span><span class="v">' + Math.round(st.uptime_s/3600*10)/10 + ' 小时</span></div>' +
-    (st.sends.last_error ? '<div class="runerr">最近错误：' + esc(st.sends.last_error) + '</div>' : '');
-}
-/* ---- 锚点弹窗（编辑类表单用，跟在按钮下面；确认类仍用底部 sheet） ---- */
-let POP = null;
-function openPopover(anchor, title, bodyHtml, buttons){
-  closePopover();
-  const el = document.createElement('div');
-  el.className = 'popover';
-  el.innerHTML = '<div class="pop-title"><span></span><button class="pop-x" type="button" aria-label="关闭">\u00d7</button></div><div class="pop-body"></div><div class="btnrow pop-btns"></div>';
-  el.querySelector('.pop-title span').textContent = title;
-  el.querySelector('.pop-body').innerHTML = bodyHtml;
-  const bb = el.querySelector('.pop-btns');
-  (buttons || []).forEach(b => {
-    const btn = document.createElement('button');
-    btn.className = 'btn ' + (b.kind || ''); btn.textContent = b.text; btn.type = 'button';
-    btn.addEventListener('click', () => b.onClick && b.onClick());
-    bb.appendChild(btn);
-  });
-  const cancel = document.createElement('button');
-  cancel.className = 'btn ghost'; cancel.textContent = '取消'; cancel.type = 'button';
-  cancel.addEventListener('click', closePopover);
-  bb.appendChild(cancel);
-  el.querySelector('.pop-x').addEventListener('click', closePopover);
-  document.body.appendChild(el);
-  const r = anchor.getBoundingClientRect();
-  const w = el.offsetWidth;
-  let left = r.right + window.scrollX - w;
-  left = Math.max(8 + window.scrollX, Math.min(left, window.scrollX + window.innerWidth - w - 8));
-  el.style.left = left + 'px';
-  el.style.top = (r.bottom + window.scrollY + 8) + 'px';
-  POP = {el: el, anchor: anchor};
-}
-function closePopover(){ if(POP){ POP.el.remove(); POP = null; } }
-document.addEventListener('click', e => {
-  if(POP && !POP.el.contains(e.target) && !POP.anchor.contains(e.target)) closePopover();
-});
-/* ---- 弹窗 ---- */
-function openSheet(title, bodyHtml, buttons){
-  $('#sheetTitle').textContent = title;
-  $('#sheetBody').innerHTML = bodyHtml;
-  const bb = $('#sheetBtns'); bb.innerHTML = '';
-  (buttons || []).forEach(b => {
-    const btn = document.createElement('button');
-    btn.className = 'btn ' + (b.kind || ''); btn.textContent = b.text; btn.type = 'button';
-    btn.addEventListener('click', () => b.onClick && b.onClick());
-    bb.appendChild(btn);
-  });
-  const cancel = document.createElement('button');
-  cancel.className = 'btn ghost'; cancel.textContent = '取消'; cancel.type = 'button';
-  cancel.addEventListener('click', closeSheet);
-  bb.appendChild(cancel);
-  $('#overlay').classList.add('open');
-}
-function closeSheet(){ $('#overlay').classList.remove('open'); }
-$('#overlay').addEventListener('click', e => { if(e.target.id === 'overlay') closeSheet(); });
-document.addEventListener('keydown', e => { if(e.key === 'Escape'){ closePopover(); closeSheet(); } });
-function setRowResult(wid, ok, text){
-  const el = document.getElementById('res-' + wid);
-  if(!el) return;
-  el.textContent = text; el.className = 'result ' + (ok ? 'ok' : 'bad');
-}
-/* ---- 动作 ---- */
-async function testWorker(wid, btn){
-  delete PROXY_TEST[wid];
-  btn.disabled = true; const old = btn.textContent; btn.textContent = '测试中…';
-  setRowResult(wid, true, '正在用该账号开页验证登录状态（只读，不发消息），请稍候…');
-  try{
-    const r = await api('/admin/api/workers/' + wid + '/test', {method:'POST', body:'{}'});
-    setRowResult(wid, !!r.ok, (r.ok ? '✓ ' : '✗ ') + (r.detail || '') + (r.ms ? ('（' + r.ms + 'ms）') : ''));
-  }catch(e){ setRowResult(wid, false, '✗ ' + e.message); }
-  btn.disabled = false; btn.textContent = old;
-}
-async function sendInstall(wid, btn){
-  btn.disabled = true; const old = btn.textContent; btn.textContent = '派送中…';
-  setRowResult(wid, true, '正在重派安装单（后台发出，需主对话已建好才派得出去），请稍候…');
-  try{
-    const r = await api('/admin/api/workers/' + wid + '/send-install', {method:'POST', body:'{}'});
-    const inst = r.install || {};
-    setRowResult(wid, !!inst.dispatched, (inst.dispatched ? '✓ 安装单已触发派送（后台线程发出，派没派成看日志；技师收到后按单装脚本）' : '✗ 安装单未触发：请看 NAS 日志'));
-  }catch(e){ setRowResult(wid, false, '✗ ' + e.message); }
-  btn.disabled = false; btn.textContent = old;
-}
-async function testLeader(btn){
-  btn.disabled = true; const old = btn.textContent; btn.textContent = '测试中…';
-  const el = document.getElementById('res-leader');
-  el.textContent = '正在验证领队账号登录状态（只读），请稍候…'; el.className = 'result';
-  try{
-    const r = await api('/admin/api/leader/test', {method:'POST', body:'{}'});
-    el.textContent = (r.ok ? '✓ ' : '✗ ') + (r.detail || '') + (r.ms ? ('（' + r.ms + 'ms）') : '');
-    el.className = 'result ' + (r.ok ? 'ok' : 'bad');
-  }catch(e){ el.textContent = '✗ ' + e.message; el.className = 'result bad'; }
-  btn.disabled = false; btn.textContent = old;
-}
-function proxyTestTime(){
-  return new Date().toLocaleTimeString('zh-CN', {hour:'2-digit', minute:'2-digit', hour12:false});
-}
-function applyProxyTest(wid){
-  const t = PROXY_TEST[wid];
-  const el = document.getElementById('res-' + wid);
-  if(!el) return;
-  if(!t){ el.innerHTML = ''; el.className = 'result'; return; }
-  el.innerHTML = '<span style="color:' + (t.ok ? 'var(--green)' : 'var(--red)') + '">' + esc(t.text) + '</span>' +
-    ' <span style="color:var(--muted)">· ' + esc(t.at) + '</span>' +
-    ' <button class="btn sm ghost" data-act="dismiss-proxy" type="button" style="padding:2px 9px" title="关闭这条结果">\u00d7</button>';
-  el.className = 'result';
-  el.querySelector('[data-act="dismiss-proxy"]').addEventListener('click', () => {
-    delete PROXY_TEST[wid]; applyProxyTest(wid);
-  });
-}
-async function testProxy(wid, btn){
-  btn.disabled = true; const old = btn.textContent; btn.textContent = '测速中…';
-  setRowResult(wid, true, '正在经该代理测连通性…');
-  try{
-    const r = await api('/admin/api/workers/' + wid + '/test-proxy', {method:'POST', body:'{}'});
-    PROXY_TEST[wid] = r.ok
-      ? {ok: true, text: '✓ 代理可用，出口 ' + (r.exit_ip || '—') + '，延迟 ' + r.latency_ms + 'ms', at: proxyTestTime()}
-      : {ok: false, text: '✗ 代理不可用：' + (r.error_detail || r.error || ''), at: proxyTestTime()};
-    applyProxyTest(wid);
-    await loadAll(); // 列表重绘后把结果贴回去，不会一闪而过
-    applyProxyTest(wid);
-  }catch(e){
-    PROXY_TEST[wid] = {ok: false, text: '✗ ' + e.message, at: proxyTestTime()};
-    applyProxyTest(wid);
-  }
-  btn.disabled = false; btn.textContent = old;
-}
-function editWorker(wid, anchor){
-  // 编辑技师: 只改名字、代理。状态不让手动改 (由系统自动算:
-  // 在途有单=工作中, 没单且能联系上=待命, 联系不上=离线),
-  // 所以这里不放状态下拉框。
-  const w = DATA.workers.find(x => String(x.id) === String(wid));
-  if(!w) return;
-  const p = w.proxy || {};
-  openPopover(anchor, '编辑 · ' + w.label,
-    '<div class="field"><label>名字</label><input type="text" id="edName" value="' + esc(w.label) + '" placeholder="88号技师"></div>' +
-    '<div class="field"><label>代理地址</label><input type="text" id="pxServer" value="' + esc(p.server || '') + '" placeholder="http://<NAS IP>:20201（留空 = 直连）"></div>' +
-    '<div class="field"><label>用户名</label><input type="text" id="pxUser" value="' + esc(p.username || '') + '" placeholder="DBOND"></div>' +
-    '<div class="field"><label>密码</label><input type="password" id="pxPass" placeholder="' + (p.has_password ? '留空 = 保留原密码' : '无密码可留空') + '"><div class="hint">留空保留原密码；填了就换成新的。</div></div>' +
-    '<div class="field"><p class="note gray" style="margin:0">状态不用改：系统按在途单子自动算（工作中/待命/离线）。</p></div>',
-    [{text:'保存', kind:'primary', onClick: async () => {
-      const server = $('#pxServer').value.trim();
-      const body = {label: $('#edName').value.trim(),
-        proxy: server ? {server: server, username: $('#pxUser').value.trim(), password: $('#pxPass').value} : null};
-      try{
-        await api('/admin/api/workers/' + wid, {method:'POST', body: JSON.stringify(body)});
-        closePopover(); toast('已保存'); await loadAll();
-      }catch(e){ toast('保存失败：' + e.message); }
-    }}]);
-}
-function rotateWorkerUploadKey(wid){
-  // 轮换单个技师专属 Key: 只存哈希、不回明文; 轮换后重派安装单取新 Key。
-  const w = DATA.workers.find(x => String(x.id) === String(wid));
-  openSheet('轮换专属 Key · ' + (w ? w.label : wid),
-    '<p style="font-size:14px; line-height:1.7; margin:0">只轮换这位技师的专属上传 Key，其他技师不受影响。旧 Key 立即失效；新 Key 只存哈希、页面不显示明文。</p>' +
-    '<p style="font-size:12.5px; color:var(--muted); line-height:1.6; margin:8px 0 0">轮换后请重派安装单，让技师凭一次性口令取新 Key，才能继续传文件、推回单。只有 key 泄露、技师离队时才需要轮换。</p>',
-    [{text:'确认轮换专属 Key', kind:'warn', onClick: async () => {
-      try{
-        const r = await api('/admin/api/workers/' + wid + '/rotate-upload-key', {method:'POST', body:'{}'});
-        closeSheet(); toast(r.detail || '专属 Key 已轮换，请重派安装单'); await loadAll();
-      }catch(e){ toast('轮换失败：' + e.message); }
-    }}]);
-}
-function rotateSendKey(){
-  openSheet('轮换发送 Key（领队）',
-    '<p style="font-size:14px; line-height:1.7; margin:0">旧 Key 立即失效。轮换后领队需从 NAS 的 send-key.txt 读新 Key（SSH 读文件），面板里存的那份也要跟着换，否则派单会报 401。</p>' +
-    '<p style="font-size:12.5px; color:var(--muted); line-height:1.6; margin:8px 0 0">只有 key 泄露、技师离队时才需要轮换，平时不用动。</p>',
-    [{text:'确认轮换', kind:'warn', onClick: async () => {
-      try{
-        const r = await api('/admin/api/rotate-send-key', {method:'POST', body:'{}'});
-        closeSheet(); toast('已轮换，新 Key：' + r.send_key_masked + '，请及时更新领队侧'); await loadAll();
-      }catch(e){ toast('轮换失败：' + e.message); }
-    }}]);
-}
-function editLeader(anchor){
-  // 只改领队名字，不换账号。换账号用“更换领队”。
-  const ld = DATA.leader;
-  openPopover(anchor, '编辑领队',
-    '<div class="field"><label>领队名字</label><input type="text" id="ldEditName" value="' + esc(ld.label || '') + '"></div>' +
-    '<div class="field"><p class="note gray" style="margin:0">只改显示名字，不换账号、不动发送 Key。</p></div>',
-    [{text:'保存', kind:'primary', onClick: async () => {
-      const label = $('#ldEditName').value.trim();
-      if(!label){ toast('名字不能为空'); return; }
-      try{
-        await api('/admin/api/leader', {method:'POST', body: JSON.stringify({account_id: ld.account_id, label: label})});
-        closePopover(); toast('领队名字已改'); await loadAll();
-      }catch(e){ toast('保存失败：' + e.message); }
-    }}]);
-}
-function changeLeader(anchor){
-  const opts = DATA.accounts.map(a =>
-    '<option value="' + esc(a.id) + '"' + (DATA.leader.account_id === a.id ? ' selected' : '') + '>' +
-    esc(a.label) + '（来源 ' + esc(a.source) + (a.onboarded ? ' · ' + (a.role === 'leader' ? '现任领队' : '已是技师') : ' · 未入编') + '）</option>').join('');
-  openPopover(anchor, '更换领队',
-    '<div class="field"><label>领队账号</label><select id="ldAcc"><option value="">— 不关联账号（只留名字）—</option>' + opts + '</select></div>' +
-    '<div class="field"><label>领队名字</label><input type="text" id="ldName" value="' + esc(DATA.leader.label || '') + '"></div>' +
-    '<div class="field"><p class="note gray" style="margin:0">领队只有一个，换了就换掉旧的。发送 Key 跟着领队身份走，不跟着账号名走。</p></div>',
-    [{text:'保存领队', kind:'primary', onClick: async () => {
-      const aid = $('#ldAcc').value || null;
-      const label = $('#ldName').value.trim();
-      try{
-        await api('/admin/api/leader', {method:'POST', body: JSON.stringify({account_id: aid, label: label})});
-        closePopover(); toast('领队已更换'); await loadAll();
-      }catch(e){ toast('保存失败：' + e.message); }
-    }}]);
-  $('#ldAcc').addEventListener('change', () => {
-    const a = DATA.accounts.find(x => x.id === $('#ldAcc').value);
-    if(a) $('#ldName').value = a.label;
-  });
-}
-function onboardAccount(aid, anchor){
-  const a = DATA.accounts.find(x => x.id === aid);
-  if(!a) return;
-  openPopover(anchor, '设为技师 · ' + a.label,
-    '<div class="field"><label>' + '技师名字</label>' +
-    '<input type="text" id="obName" value="' + esc(a.label) + '">' +
-    '<div class="hint">不填就用账号标签当名字。名字和账号标签是分开的，靠账号 ID 关联，改一边不影响另一边。上传 Key 是这位技师专属的，凭安装单一次性口令兑换。</div></div>',
-    [{text:'设为技师并派安装单', kind:'primary', onClick: async () => {
-      try{
-        const r = await api('/admin/api/accounts/' + aid + '/onboard', {method:'POST', body: JSON.stringify({label: $('#obName').value.trim()})});
-        closePopover(); toast('已设为技师，安装单已派，技师凭口令取专属 Key'); await loadAll();
-      }catch(e){ toast('失败：' + e.message); }
-    }}]);
-}
-async function setLeaderByAccount(aid){
-  try{
-    await api('/admin/api/accounts/' + aid + '/set-leader', {method:'POST', body:'{}'});
-    toast('已设为领队'); await loadAll();
-  }catch(e){ toast('失败：' + e.message); }
-}
-async function deleteAccount(aid){
-  const a = DATA.accounts.find(x => x.id === aid);
-  openSheet('删除账号 · ' + (a ? a.label : aid),
-    '<p style="font-size:14px; line-height:1.7; margin:0">只删这个账号的登录会话（profile 目录一并删掉）。若它已是技师，技师配置一并移除（账号变回未入编的说法不适用，账号本身就没了）。</p>',
-    [{text:'确认删除', kind:'danger', onClick: async () => {
-      try{
-        const r = await api('/admin/api/accounts/' + aid, {method:'DELETE'});
-        closeSheet(); toast('账号已删除' + (r.removed_worker ? '（同时移除了技师 ' + r.removed_worker + '）' : '')); await loadAll();
-      }catch(e){ toast('删除失败：' + e.message); }
-    }}]);
-}
-function removeWorker(wid){
-  const w = DATA.workers.find(x => String(x.id) === String(wid));
-  openSheet('移除技师 · ' + (w ? w.label : wid),
-    '<p style="font-size:14px; line-height:1.7; margin:0">只删 workers.json 里的配置，账号本身还在，会变回“未入编”，以后还能再设成技师。</p>',
-    [{text:'确认移除', kind:'danger', onClick: async () => {
-      try{
-        await api('/admin/api/workers/' + wid, {method:'DELETE'});
-        closeSheet(); toast('已移除'); await loadAll();
-      }catch(e){ toast('移除失败：' + e.message); }
-    }}]);
-}
-/* ---- 内嵌网页登录 ---- */
-let LOGIN = {active:false, sessionId:null, timer:null, shotTimer:null};
-/* login-type-input:start */
-/* 移动端打字转发: 截图画面不是真 input, 手机不弹软键盘。
-   画面下方放真 input 调键盘, 输入立即转发到 NAS 浏览器并清空,
-   本地不保留内容; 密码字段由 syncLoginTypeInput 切掩码。 */
-function attachLoginTypeInput(input, send){
-  if(!input) return null;
-  let composing = false;
-  function flush(){
-    const text = input.value;
-    if(!text) return;
-    input.value = '';
-    send({type:'text', text:text});
-  }
-  function sendKey(key){ send({type:'key', key:key}); }
-  input.addEventListener('compositionstart', () => { composing = true; });
-  input.addEventListener('compositionend', () => { composing = false; flush(); });
-  input.addEventListener('input', e => {
-    if(composing || e.isComposing) return;
-    flush();
-  });
-  input.addEventListener('beforeinput', e => {
-    if(composing || e.isComposing) return;
-    if(e.inputType === 'deleteContentBackward' && !input.value){
-      e.preventDefault(); sendKey('Backspace');
-    }else if(e.inputType === 'deleteContentForward' && !input.value){
-      e.preventDefault(); sendKey('Delete');
-    }else if(e.inputType === 'insertLineBreak' || e.inputType === 'insertParagraph'){
-      e.preventDefault(); flush(); sendKey('Enter');
-    }
-  });
-  input.addEventListener('paste', e => {
-    const cd = e.clipboardData;
-    const text = cd ? cd.getData('text') : '';
-    if(text){ e.preventDefault(); flush(); send({type:'text', text:text}); }
-  });
-  input.addEventListener('keydown', e => {
-    if(composing || e.isComposing || e.key === 'Process') return;
-    if((e.ctrlKey || e.metaKey) && e.key.length === 1){
-      const k = e.key.toLowerCase();
-      if(k === 'v') return; // 粘贴走 paste 事件整段转发
-      e.preventDefault(); flush();
-      sendKey((e.metaKey ? 'Meta' : 'Control') + '+' + k);
-      return;
-    }
-    if(e.altKey && e.key.length === 1){
-      e.preventDefault(); flush(); sendKey('Alt+' + e.key.toLowerCase()); return;
-    }
-    switch(e.key){
-      case 'Enter': e.preventDefault(); flush(); sendKey('Enter'); break;
-      case 'Backspace':
-        if(!input.value){ e.preventDefault(); sendKey('Backspace'); } break;
-      case 'Delete':
-        if(!input.value){ e.preventDefault(); sendKey('Delete'); } break;
-      case 'Tab': e.preventDefault(); flush(); sendKey('Tab'); break;
-      case 'Escape': e.preventDefault(); sendKey('Escape'); break;
-      case ' ': e.preventDefault(); flush(); sendKey('Space'); break;
-      case 'ArrowLeft': case 'ArrowRight': case 'ArrowUp': case 'ArrowDown':
-      case 'Home': case 'End': case 'PageUp': case 'PageDown':
-        e.preventDefault(); flush(); sendKey(e.key); break;
-    }
-  });
-  return {flush: flush, clear: function(){ input.value = ''; }};
-}
-function syncLoginTypeInput(input, focus){
-  if(!input) return;
-  const isPw = !!(focus && focus.type === 'password');
-  const want = isPw ? 'password' : 'text';
-  if(input.type !== want) input.type = want;
-  const ph = (focus && focus.placeholder) || '';
-  input.inputMode = (!isPw && /mail|邮箱/i.test(ph)) ? 'email' : 'text';
-  input.placeholder = isPw
-    ? '在这里输入密码（掩码显示，立即转发并清空）'
-    : '点画面里的输入框后，在这里打字（手机点这里调键盘）';
-}
-/* login-type-input:end */
-const loginTypeCtl = attachLoginTypeInput($('#loginTypeInput'), cmd => {
-  if(!LOGIN.active || !LOGIN.sessionId) return;
-  api('/admin/api/login-session/input', {method:'POST', body: JSON.stringify(cmd)}).catch(()=>{});
-});
-function loginForm(){
-  return {label: $('#labelInput').value.trim(),
-    role: $('#roleInput').value,
-    worker_label: $('#workerNameInput').value.trim()};
-}
-function loginResult(ok, text){
-  const res = $('#loginResult');
-  res.textContent = text; res.className = 'result ' + (ok ? 'ok' : 'bad'); res.classList.remove('hidden');
-}
-function showLoginView(show){
-  $('#loginView').classList.toggle('hidden', !show);
-  if(!show){
-    const img = $('#loginShot'); img.removeAttribute('src');
-    if(loginTypeCtl) loginTypeCtl.clear();
-    syncLoginTypeInput($('#loginTypeInput'), null);
-  }
-}
-function stopLoginPoll(){
-  LOGIN.active = false;
-  if(LOGIN.timer){ clearInterval(LOGIN.timer); LOGIN.timer = null; }
-  if(LOGIN.shotTimer){ clearInterval(LOGIN.shotTimer); LOGIN.shotTimer = null; }
-}
-async function pollLogin(){
-  try{
-    const r = await api('/admin/api/login-session');
-    const s = r.session;
-    if(!s){ stopLoginPoll(); showLoginView(false); return; }
-    LOGIN.sessionId = s.session_id;
-    const st = $('#loginStatus');
-    const hint = $('#loginFocusHint');
-    if(s.status === 'running' || s.status === 'waiting'){
-      const left = Math.max(0, Math.round((s.expires_at - Date.now()/1000)/60));
-      st.textContent = '登录进行中：在画面里登录 muse.ai（' + left + ' 分钟后自动关闭）';
-      // 焦点提示：后端只回元素的 tag/type/placeholder，不回任何输入内容。
-      if(hint){
-        const f = s.last_focus;
-        syncLoginTypeInput($('#loginTypeInput'), f);
-        if(f && (f.tag === 'INPUT' || f.tag === 'TEXTAREA')){
-          hint.textContent = '已点中输入框' + (f.placeholder ? '（' + f.placeholder + '）' : '') + '，在下方输入框打字';
-        }else{
-          hint.textContent = '还没点中输入框，请点一下画面里的输入框再打字';
-        }
-      }
-    }else if(s.status === 'verifying'){
-      st.textContent = '已登录，正在验证并保存账号…';
-    }else if(s.status === 'done'){
-      st.textContent = '✓ ' + (s.detail || '已保存');
-      loginResult(true, '✓ ' + (s.detail || '已保存') + (s.result && s.result.worker ? '，已设为技师' : ''));
-      stopLoginPoll(); showLoginView(false); await loadAll();
-    }else{ // failed / cancelled / timeout
-      st.textContent = '✗ ' + (s.detail || '登录结束');
-      loginResult(false, '✗ ' + (s.detail || '登录结束'));
-      stopLoginPoll(); showLoginView(false);
-    }
-  }catch(e){ /* 401 由 api() 处理跳登录；其它错误下一轮再试 */ }
-}
-async function refreshLoginShot(){
-  if(!LOGIN.active) return;
-  try{
-    const res = await fetch('/admin/api/login-session/shot', {headers:{'Authorization':'Bearer ' + SESSION}});
-    if(res.status === 204 || !res.ok) return;
-    const blob = await res.blob();
-    const url = URL.createObjectURL(blob);
-    const img = $('#loginShot');
-    const old = img.dataset.blobUrl;
-    img.src = url; img.dataset.blobUrl = url;
-    if(old) URL.revokeObjectURL(old);
+    const r = await fetch('/admin/api/status',
+      {headers:{Authorization:'Bearer ' + t}});
+    const d = await r.json().catch(() => ({}));
+    if(r.ok) location.href = d.must_change_password
+      ? '/admin/settings?must_change=1'
+      : '/admin/chats';
   }catch(e){}
-}
-function startLoginPoll(){
-  LOGIN.active = true;
-  showLoginView(true);
-  $('#loginStatus').textContent = '正在打开 muse.ai 登录页…';
-  pollLogin();
-  LOGIN.timer = setInterval(pollLogin, 1000);
-  LOGIN.shotTimer = setInterval(refreshLoginShot, 1000);
-  refreshLoginShot();
-}
-async function startLogin(){
-  const f = loginForm();
-  if(!f.label){ loginResult(false, '请先填账号标签'); return; }
-  const btn = $('#loginStartBtn');
-  btn.disabled = true; btn.textContent = '正在打开登录页…';
-  try{
-    const r = await api('/admin/api/login-session/start', {method:'POST', body: JSON.stringify(f)});
-    LOGIN.sessionId = r.session.session_id;
-    loginResult(true, '登录页已打开，在下面画面里登录 muse.ai。');
-    startLoginPoll();
-  }catch(e){ loginResult(false, '✗ 开始登录失败：' + e.message); }
-  btn.disabled = false; btn.textContent = '开始网页登录';
-}
-async function createLoginLink(){
-  const f = loginForm();
-  if(!f.label){ loginResult(false, '请先填账号标签'); return; }
-  const btn = $('#loginLinkBtn');
-  btn.disabled = true; btn.textContent = '生成中…';
-  try{
-    const r = await api('/admin/api/login-link', {method:'POST', body: JSON.stringify(f)});
-    const link = location.origin + r.path;
-    let msg = '一次性登录链接已生成（10 分钟有效、用一次作废）：' + link + ' —— 把链接发给那个人，他自己点开登录。';
-    if(r.replaced && r.replaced_labels && r.replaced_labels.length){
-      msg += ' 旧链接已作废（' + r.replaced_labels.join('、') + '），不用等它过期。';
-    }
-    loginResult(true, msg);
-    if(await copyText(link)) toast('登录链接已复制');
-    refreshLoginLinkStatus();
-  }catch(e){ loginResult(false, '✗ 生成链接失败：' + e.message); }
-  btn.disabled = false; btn.textContent = '生成一次性登录链接';
-}
-async function refreshLoginLinkStatus(){
-  const el = $('#loginLinkStatus'); const btn = $('#loginLinkRevokeBtn');
-  if(!el || !btn) return;
-  try{
-    const r = await api('/admin/api/login-link');
-    const p = r.pending;
-    if(!p){ el.classList.add('hidden'); btn.classList.add('hidden'); return; }
-    const left = Math.max(0, Math.round(p.expires_in_s / 60));
-    el.textContent = '未使用的登录链接：' + p.label + '（还剩约 ' + left + ' 分钟' + (p.running ? '，朋友正在登录中' : '') + '）';
-    el.classList.remove('hidden');
-    if(p.running){ btn.classList.add('hidden'); } else { btn.classList.remove('hidden'); }
-  }catch(e){ el.classList.add('hidden'); btn.classList.add('hidden'); }
-}
-async function revokeLoginLink(){
-  const btn = $('#loginLinkRevokeBtn');
-  btn.disabled = true;
-  try{
-    const r = await api('/admin/api/login-link/revoke', {method:'POST', body:'{}'});
-    loginResult(true, r.revoked ? ('已撤销 ' + r.revoked + ' 条未使用的登录链接' + (r.revoked_labels && r.revoked_labels.length ? '（' + r.revoked_labels.join('、') + '）' : '') + '，旧链接点开即失效。') : '没有可撤销的未使用链接。');
-  }catch(e){ loginResult(false, '✗ 撤销失败：' + e.message); }
-  btn.disabled = false;
-  refreshLoginLinkStatus();
-}
-async function cancelLogin(){
-  try{ await api('/admin/api/login-session/cancel', {method:'POST', body:'{}'}); }catch(e){}
-  stopLoginPoll(); showLoginView(false); loginResult(true, '已取消登录。');
-}
-$('#loginStartBtn').addEventListener('click', startLogin);
-$('#loginLinkBtn').addEventListener('click', createLoginLink);
-$('#loginLinkRevokeBtn').addEventListener('click', revokeLoginLink);
-$('#loginCancelBtn').addEventListener('click', cancelLogin);
-$('#loginShot').addEventListener('click', e => {
-  if(!LOGIN.active || !LOGIN.sessionId) return;
-  // 同步聚焦下方真输入框调起手机键盘; 桌面物理键盘也走它转发。
-  const ti = $('#loginTypeInput');
-  try{ ti.focus({preventScroll:true}); }catch(e){ ti.focus(); }
-  const img = e.currentTarget;
-  const r = img.getBoundingClientRect();
-  const scaleX = img.naturalWidth / r.width, scaleY = img.naturalHeight / r.height;
-  const x = Math.round((e.clientX - r.left) * scaleX);
-  const y = Math.round((e.clientY - r.top) * scaleY);
-  // 输入请求即发即忘：不等接口返回，打字不排队、不卡顿。
-  api('/admin/api/login-session/input', {method:'POST', body: JSON.stringify({type:'click', x:x, y:y})}).catch(()=>{});
-});
-// 鼠标移动转发（100ms 节流，只发最新位置）：光标/悬停能跟上。
-let loginMoveLast = 0;
-$('#loginShotBox').addEventListener('mousemove', e => {
-  if(!LOGIN.active || !LOGIN.sessionId) return;
-  const now = Date.now();
-  if(now - loginMoveLast < 100) return;
-  loginMoveLast = now;
-  const img = $('#loginShot');
-  if(!img.naturalWidth) return;
-  const r = img.getBoundingClientRect();
-  if(!r.width || !r.height) return;
-  const x = Math.round((e.clientX - r.left) * img.naturalWidth / r.width);
-  const y = Math.round((e.clientY - r.top) * img.naturalHeight / r.height);
-  api('/admin/api/login-session/input', {method:'POST', body: JSON.stringify({type:'move', x:x, y:y})}).catch(()=>{});
-});
-$('#loginShotBox').addEventListener('keydown', e => {
-  if(!LOGIN.active || !LOGIN.sessionId) return;
-  if(e.key === 'F5') return;
-  e.preventDefault();
-  const mods = [];
-  if(e.ctrlKey) mods.push('Control');
-  if(e.metaKey) mods.push('Meta');
-  if(e.altKey) mods.push('Alt');
-  if(e.shiftKey && e.key.length > 1) mods.push('Shift');
-  const key = e.key === ' ' ? 'Space' : e.key;
-  const combo = mods.length ? mods.join('+') + '+' + key : key;
-  // 输入请求即发即忘：不等接口返回，打字不排队、不卡顿。
-  api('/admin/api/login-session/input', {method:'POST', body: JSON.stringify({type:'key', key:combo})}).catch(()=>{});
-});
-$('#loginShotBox').addEventListener('wheel', e => {
-  if(!LOGIN.active || !LOGIN.sessionId) return;
-  e.preventDefault();
-  api('/admin/api/login-session/input', {method:'POST', body: JSON.stringify({type:'wheel', deltaY: e.deltaY})}).catch(()=>{});
-}, {passive:false});
-$('#workerSearch').addEventListener('input', renderWorkers);
-$('#workerStatusFilter').addEventListener('change', renderWorkers);
-async function saveCredentials(){
-  const cur = $('#curPassInput').value;
-  const nu = $('#newUserInput').value.trim();
-  const np = $('#newPassInput').value;
-  const np2 = $('#newPass2Input').value;
-  const res = $('#credResult');
-  if(!cur){ res.textContent = '请先输当前密码'; res.className = 'result bad'; res.classList.remove('hidden'); return; }
-  if(!nu && !np){ res.textContent = '新用户名和新密码至少改一项'; res.className = 'result bad'; res.classList.remove('hidden'); return; }
-  if(np && np !== np2){ res.textContent = '两次新密码不一致'; res.className = 'result bad'; res.classList.remove('hidden'); return; }
-  if(MUST_CHANGE && !np){ res.textContent = '当前仍是默认口令，必须设置新密码（10–64 字）'; res.className = 'result bad'; res.classList.remove('hidden'); return; }
-  if(np && (np.length < 10 || np.length > 64)){ res.textContent = '新密码 10–64 字'; res.className = 'result bad'; res.classList.remove('hidden'); return; }
-  if(np && np === 'admin'){ res.textContent = '新密码不能是默认口令'; res.className = 'result bad'; res.classList.remove('hidden'); return; }
-  if(np && nu && np === nu){ res.textContent = '新密码不能与用户名相同'; res.className = 'result bad'; res.classList.remove('hidden'); return; }
-  try{
-    const r = await api('/admin/api/change-credentials', {method:'POST', body: JSON.stringify({
-      current_password: cur, new_username: nu, new_password: np})});
-    res.textContent = '✓ 已保存，下次登录用新的用户名' + (r.username ? '（' + r.username + '）' : '') + '和密码';
-    res.className = 'result ok'; res.classList.remove('hidden');
-    $('#curPassInput').value = ''; $('#newUserInput').value = '';
-    $('#newPassInput').value = ''; $('#newPass2Input').value = '';
-    if(!r.must_change_password){
-      MUST_CHANGE = false;
-      $('#mustChangeBanner').classList.add('hidden');
-      closePopover(); toast('密码已改，可以继续使用');
-      await loadAll().catch(() => {}); enterMain();
-    }
-  }catch(e){
-    res.textContent = '✗ 保存失败：' + e.message; res.className = 'result bad'; res.classList.remove('hidden');
-  }
-}
-function openCredentials(anchor){
-  openPopover(anchor, '账号设置',
-    (MUST_CHANGE ? '<p class="note" style="margin:0 0 12px">当前仍是默认口令，必须先设置新密码（10–64 字，不能是默认口令、不能与用户名相同）才能继续使用后台。</p>' : '') +
-    '<p class="note gray" style="margin:0 0 12px">后台登录的用户名和密码，两个都能改。改完立即生效，下次登录用新的。只改一项就把另一项留空。</p>' +
-    '<div class="field"><label>当前密码</label><input type="password" id="curPassInput" placeholder="输当前密码确认是本人" autocomplete="current-password"></div>' +
-    '<div class="field"><label>新用户名（留空 = 不改）</label><input type="text" id="newUserInput" maxlength="32" placeholder="例如 admin" autocomplete="off"></div>' +
-    '<div class="field"><label>新密码（留空 = 不改，10–64 字，不能是默认口令/用户名）</label><input type="password" id="newPassInput" placeholder="新密码" autocomplete="new-password"></div>' +
-    '<div class="field"><label>再输一次新密码</label><input type="password" id="newPass2Input" placeholder="确认新密码" autocomplete="new-password"></div>' +
-    '<div class="result hidden" id="credResult"></div>',
-    [{text:'保存账号', kind:'primary', onClick: saveCredentials}]);
-}
-$('#settingsBtn').addEventListener('click', e => openCredentials(e.currentTarget));
-$('#mustChangeBtn').addEventListener('click', () => openCredentials($('#settingsBtn')));
-$('#accessSaveBtn').addEventListener('click', saveAccess);
-$('#accessPublicUrl').addEventListener('input', () => { ACCESS_DIRTY = true; });
-/* ---- 启动 ---- */
-if(SESSION){
-  api('/admin/api/status').then(st => {
-    if(st.must_change_password){ showMustChange(); return; }
-    return loadAll().then(() => enterMain());
-  }).catch(() => { /* showGate 已处理 */ });
-}else{
-  showGate('');
-}
-/* ---- 定时刷新：每 30 秒拉一次最新状态（登录后、页面可见时才拉） ---- */
-setInterval(() => {
-  if(!SESSION || document.hidden || MUST_CHANGE) return;
-  loadAll().catch(() => {});
-}, 30000);
-document.addEventListener('visibilitychange', () => {
-  if(!document.hidden && SESSION && !MUST_CHANGE) loadAll().catch(() => {});
-});
-</script>
-</body>
-</html>
-'''
-
-# ------------------------------------------------------------------
-# 朋友一次性登录页 (独立页，不走后台登录，凭链接里的口令鉴权；
-# __LOGIN_TOKEN__ 由 friend_login_page 换成真实口令)
-# 只给看自己的登录画面，不给看后台；密码框本身是掩码显示。
-# ------------------------------------------------------------------
-LOGIN_HTML = r'''<!doctype html>
-<html lang="zh-CN">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>musehub · 登录账号</title>
-<style>
-*{box-sizing:border-box}
-body{margin:0; padding:0; font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif; background:#eef0f6; color:#1c1c1e; min-height:100vh}
-@media (prefers-color-scheme: dark){ body{background:#0b0d14; color:#f5f5f7} }
-.wrap{max-width:760px; margin:0 auto; padding:22px 16px 48px}
-h1{font-size:22px; margin:0 0 8px}
-p{color:#6b6b70; font-size:14px; line-height:1.7; margin:0 0 14px}
-@media (prefers-color-scheme: dark){ p{color:#9a9aad} }
-.btn{border:1px solid rgba(120,120,128,.25); background:#fff; color:#1c1c1e; font-size:14px; padding:10px 18px; border-radius:999px; cursor:pointer}
-.btn.primary{background:#0a84ff; border-color:transparent; color:#fff; font-weight:600}
-.btn.danger{background:rgba(255,59,48,.12); border-color:transparent; color:#ff3b30; font-weight:600}
-.btn:disabled{opacity:.5; cursor:wait}
-.btnrow{display:flex; gap:8px; flex-wrap:wrap; margin-top:12px}
-.shot{margin-top:12px; border-radius:16px; overflow:hidden; border:1px solid rgba(120,120,128,.25); background:#000; outline:none}
-.shot:focus{border-color:#0a84ff}
-.shot img{display:block; width:100%; height:auto; cursor:crosshair}
-.typebar{margin-top:10px}
-.typebar input{width:100%; padding:11px 13px; border-radius:14px; font-size:16px; border:1px solid rgba(120,120,128,.35); background:#fff; color:#1c1c1e; font-family:inherit; outline:none}
-@media (prefers-color-scheme: dark){ .typebar input{background:#1c1c22; color:#f5f5f7} }
-.typebar input:focus{border-color:#0a84ff}
-.status{font-size:14px; line-height:1.7; margin-top:12px}
-.status.ok{color:#30d158} .status.bad{color:#ff3b30}
-.hint{font-size:12.5px; color:#8e8e93; line-height:1.6; margin-top:10px}
-.hidden{display:none !important}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <h1>musehub · 登录你的 Muse 账号</h1>
-  <p>领队发给你的入编登录链接，10 分钟有效、用一次作废。点“开始登录”，在下面的画面里直接登录 muse.ai，登上后你的账号会自动保存为未入编，领队再把你设为技师。密码框只显示 •••。</p>
-  <div class="btnrow" id="startRow">
-    <button class="btn primary" id="startBtn" type="button">开始登录</button>
-  </div>
-  <div class="status" id="status"></div>
-  <div class="hidden" id="view">
-    <div class="shot" id="shotBox" tabindex="0"><img id="shot" alt="登录画面"></div>
-    <div class="typebar"><input type="text" id="typeInput" inputmode="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" enterkeyhint="enter" placeholder="点画面里的输入框后，在这里打字（手机点这里调键盘）" aria-label="登录输入转发"></div>
-    <p class="hint" id="focusHint">还没点中输入框，请点一下画面里的输入框再打字</p>
-    <div class="btnrow">
-      <button class="btn danger" id="cancelBtn" type="button">取消登录</button>
-    </div>
-    <p class="hint">点画面里的输入框，再在下方输入框打字（电脑也可直接打字）；点按钮用鼠标点。输入会立即转发到登录画面并清空，密码框自动掩码、不保留。一次只能登一个账号，10 分钟没登上会自动关闭。</p>
-  </div>
-</div>
-<script>
-const TOKEN = '__LOGIN_TOKEN__';
-const $ = s => document.querySelector(s);
-let ACTIVE = false, TIMER = null, SHOT_TIMER = null;
-async function jget(path){
-  const r = await fetch(path);
-  let d = {};
-  try{ d = await r.json(); }catch(e){}
-  if(!r.ok) throw new Error((d && d.detail) || ('HTTP ' + r.status));
-  return d;
-}
-async function jpost(path, body){
-  const r = await fetch(path, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body || {})});
-  let d = {};
-  try{ d = await r.json(); }catch(e){}
-  if(!r.ok) throw new Error((d && d.detail) || ('HTTP ' + r.status));
-  return d;
-}
-function setStatus(text, cls){
-  const el = $('#status');
-  el.textContent = text; el.className = 'status' + (cls ? ' ' + cls : '');
-}
-function stopPoll(){
-  ACTIVE = false;
-  if(typeof typeCtl !== 'undefined' && typeCtl) typeCtl.clear();
-  if(TIMER){ clearInterval(TIMER); TIMER = null; }
-  if(SHOT_TIMER){ clearInterval(SHOT_TIMER); SHOT_TIMER = null; }
-}
-async function poll(){
-  try{
-    const r = await jget('/login/api/session/status?token=' + encodeURIComponent(TOKEN));
-    const s = r.session;
-    if(!s || s.status === 'idle'){ return; }
-    if(s.status === 'running' || s.status === 'waiting'){
-      setStatus('登录进行中：在画面里登录 muse.ai。');
-      // 焦点提示：后端只回元素的 tag/type/placeholder，不回任何输入内容。
-      const hint = $('#focusHint');
-      if(hint){
-        const f = s.last_focus;
-        syncLoginTypeInput($('#typeInput'), f);
-        if(f && (f.tag === 'INPUT' || f.tag === 'TEXTAREA')){
-          hint.textContent = '已点中输入框' + (f.placeholder ? '（' + f.placeholder + '）' : '') + '，在下方输入框打字';
-        }else{
-          hint.textContent = '还没点中输入框，请点一下画面里的输入框再打字';
-        }
-      }
-    }else if(s.status === 'verifying'){
-      setStatus('已登录，正在验证并保存账号…');
-    }else if(s.status === 'done'){
-      setStatus('✓ ' + (s.detail || '已保存'), 'ok');
-      setStatus($('#status').textContent + ' 领队会把你设为技师，留意对话里的安装单。', 'ok');
-      stopPoll(); $('#view').classList.add('hidden');
-    }else{
-      setStatus('✗ ' + (s.detail || '登录结束'), 'bad');
-      stopPoll(); $('#view').classList.add('hidden');
-    }
-  }catch(e){ setStatus('✗ ' + e.message, 'bad'); stopPoll(); }
-}
-async function refreshShot(){
-  if(!ACTIVE) return;
-  try{
-    const r = await fetch('/login/api/session/shot?token=' + encodeURIComponent(TOKEN));
-    if(r.status === 204 || !r.ok) return;
-    const blob = await r.blob();
-    const url = URL.createObjectURL(blob);
-    const img = $('#shot');
-    const old = img.dataset.blobUrl;
-    img.src = url; img.dataset.blobUrl = url;
-    if(old) URL.revokeObjectURL(old);
-  }catch(e){}
-}
-$('#startBtn').addEventListener('click', async () => {
-  const btn = $('#startBtn');
-  btn.disabled = true; btn.textContent = '正在打开登录页…';
-  try{
-    await jpost('/login/api/session/start', {token: TOKEN});
-    $('#startRow').classList.add('hidden');
-    $('#view').classList.remove('hidden');
-    setStatus('正在打开 muse.ai 登录页…');
-    ACTIVE = true;
-    poll();
-    TIMER = setInterval(poll, 1000);
-    SHOT_TIMER = setInterval(refreshShot, 1000);
-    refreshShot();
-  }catch(e){
-    setStatus('✗ 开始登录失败：' + e.message, 'bad');
-    btn.disabled = false; btn.textContent = '开始登录';
-  }
-});
-$('#cancelBtn').addEventListener('click', async () => {
-  try{ await jpost('/login/api/session/cancel', {token: TOKEN}); }catch(e){}
-  stopPoll(); $('#view').classList.add('hidden');
-  setStatus('已取消登录。');
-});
-$('#shot').addEventListener('click', e => {
-  if(!ACTIVE) return;
-  // 同步聚焦下方真输入框调起手机键盘; 桌面物理键盘也走它转发。
-  const ti = $('#typeInput');
-  try{ ti.focus({preventScroll:true}); }catch(e){ ti.focus(); }
-  const img = e.currentTarget;
-  const r = img.getBoundingClientRect();
-  const sx = img.naturalWidth / r.width, sy = img.naturalHeight / r.height;
-  // 输入请求即发即忘：不等接口返回，打字不排队、不卡顿。
-  jpost('/login/api/session/input', {token: TOKEN, type:'click', x: Math.round((e.clientX - r.left) * sx), y: Math.round((e.clientY - r.top) * sy)}).catch(()=>{});
-});
-// 鼠标移动转发（100ms 节流，只发最新位置）：光标/悬停能跟上。
-let shotMoveLast = 0;
-$('#shotBox').addEventListener('mousemove', e => {
-  if(!ACTIVE) return;
-  const now = Date.now();
-  if(now - shotMoveLast < 100) return;
-  shotMoveLast = now;
-  const img = $('#shot');
-  if(!img.naturalWidth) return;
-  const r = img.getBoundingClientRect();
-  if(!r.width || !r.height) return;
-  const x = Math.round((e.clientX - r.left) * img.naturalWidth / r.width);
-  const y = Math.round((e.clientY - r.top) * img.naturalHeight / r.height);
-  jpost('/login/api/session/input', {token: TOKEN, type:'move', x: x, y: y}).catch(()=>{});
-});
-$('#shotBox').addEventListener('keydown', e => {
-  if(!ACTIVE) return;
-  if(e.key === 'F5') return;
-  e.preventDefault();
-  const mods = [];
-  if(e.ctrlKey) mods.push('Control');
-  if(e.metaKey) mods.push('Meta');
-  if(e.altKey) mods.push('Alt');
-  if(e.shiftKey && e.key.length > 1) mods.push('Shift');
-  const key = e.key === ' ' ? 'Space' : e.key;
-  const combo = mods.length ? mods.join('+') + '+' + key : key;
-  // 输入请求即发即忘：不等接口返回，打字不排队、不卡顿。
-  jpost('/login/api/session/input', {token: TOKEN, type:'key', key: combo}).catch(()=>{});
-});
-$('#shotBox').addEventListener('wheel', e => {
-  if(!ACTIVE) return;
-  e.preventDefault();
-  jpost('/login/api/session/input', {token: TOKEN, type:'wheel', deltaY: e.deltaY}).catch(()=>{});
-}, {passive:false});
-/* login-type-input:start */
-/* 移动端打字转发: 截图画面不是真 input, 手机不弹软键盘。
-   画面下方放真 input 调键盘, 输入立即转发到 NAS 浏览器并清空,
-   本地不保留内容; 密码字段由 syncLoginTypeInput 切掩码。 */
-function attachLoginTypeInput(input, send){
-  if(!input) return null;
-  let composing = false;
-  function flush(){
-    const text = input.value;
-    if(!text) return;
-    input.value = '';
-    send({type:'text', text:text});
-  }
-  function sendKey(key){ send({type:'key', key:key}); }
-  input.addEventListener('compositionstart', () => { composing = true; });
-  input.addEventListener('compositionend', () => { composing = false; flush(); });
-  input.addEventListener('input', e => {
-    if(composing || e.isComposing) return;
-    flush();
-  });
-  input.addEventListener('beforeinput', e => {
-    if(composing || e.isComposing) return;
-    if(e.inputType === 'deleteContentBackward' && !input.value){
-      e.preventDefault(); sendKey('Backspace');
-    }else if(e.inputType === 'deleteContentForward' && !input.value){
-      e.preventDefault(); sendKey('Delete');
-    }else if(e.inputType === 'insertLineBreak' || e.inputType === 'insertParagraph'){
-      e.preventDefault(); flush(); sendKey('Enter');
-    }
-  });
-  input.addEventListener('paste', e => {
-    const cd = e.clipboardData;
-    const text = cd ? cd.getData('text') : '';
-    if(text){ e.preventDefault(); flush(); send({type:'text', text:text}); }
-  });
-  input.addEventListener('keydown', e => {
-    if(composing || e.isComposing || e.key === 'Process') return;
-    if((e.ctrlKey || e.metaKey) && e.key.length === 1){
-      const k = e.key.toLowerCase();
-      if(k === 'v') return; // 粘贴走 paste 事件整段转发
-      e.preventDefault(); flush();
-      sendKey((e.metaKey ? 'Meta' : 'Control') + '+' + k);
-      return;
-    }
-    if(e.altKey && e.key.length === 1){
-      e.preventDefault(); flush(); sendKey('Alt+' + e.key.toLowerCase()); return;
-    }
-    switch(e.key){
-      case 'Enter': e.preventDefault(); flush(); sendKey('Enter'); break;
-      case 'Backspace':
-        if(!input.value){ e.preventDefault(); sendKey('Backspace'); } break;
-      case 'Delete':
-        if(!input.value){ e.preventDefault(); sendKey('Delete'); } break;
-      case 'Tab': e.preventDefault(); flush(); sendKey('Tab'); break;
-      case 'Escape': e.preventDefault(); sendKey('Escape'); break;
-      case ' ': e.preventDefault(); flush(); sendKey('Space'); break;
-      case 'ArrowLeft': case 'ArrowRight': case 'ArrowUp': case 'ArrowDown':
-      case 'Home': case 'End': case 'PageUp': case 'PageDown':
-        e.preventDefault(); flush(); sendKey(e.key); break;
-    }
-  });
-  return {flush: flush, clear: function(){ input.value = ''; }};
-}
-function syncLoginTypeInput(input, focus){
-  if(!input) return;
-  const isPw = !!(focus && focus.type === 'password');
-  const want = isPw ? 'password' : 'text';
-  if(input.type !== want) input.type = want;
-  const ph = (focus && focus.placeholder) || '';
-  input.inputMode = (!isPw && /mail|邮箱/i.test(ph)) ? 'email' : 'text';
-  input.placeholder = isPw
-    ? '在这里输入密码（掩码显示，立即转发并清空）'
-    : '点画面里的输入框后，在这里打字（手机点这里调键盘）';
-}
-/* login-type-input:end */
-const typeCtl = attachLoginTypeInput($('#typeInput'), cmd => {
-  if(!ACTIVE) return;
-  jpost('/login/api/session/input', Object.assign({token: TOKEN}, cmd)).catch(()=>{});
-});
-poll(); // 打开页先看一次状态（刚结束的会话也能看到结果）
-</script>
-</body>
-</html>
-'''
+})();
+</script>__PWA_SCRIPT__</body></html>'''

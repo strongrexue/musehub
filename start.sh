@@ -1,10 +1,7 @@
 #!/bin/bash
-# musehub 启动脚本：只剩发送器一个进程（中转站 relay 已于 2026-12-07 停用）。
-#   sender (端口 18611): 号主派单发送器 POST /send + 工人交文件 POST /upload
-#                        + 事件驱动盯对话 GET /replies（独立 watcher 浏览器在
-#                        服务进程内，CDP 19215，不另起进程）。
-# relay 代码 (relay/app.py) 与 relay.db 保留在磁盘上归档，不再启动。
+# musehub 启动脚本：单进程 sender（端口 18611）+ 公网白名单口 18612。
 set -u
+export PYTHONDONTWRITEBYTECODE=1
 
 supervise() {
   local name="$1"; shift
@@ -16,6 +13,32 @@ supervise() {
     sleep 3
   done
 }
+
+# 协议侧车 venv: 镜像内 /opt/proto-venv 优先; 过渡部署部署用持久
+# /svcdata/proto-venv (重启不丢); 都没有则侧车自动回退浏览器。
+for _pv in /opt/proto-venv /svcdata/proto-venv /opt/asr-venv /svcdata/asr-venv; do
+  if [ -d "$_pv/lib/python3.12/site-packages" ]; then
+    export PYTHONPATH="$_pv/lib/python3.12/site-packages${PYTHONPATH:+:$PYTHONPATH}"
+  fi
+done
+
+# noVNC 登录窗组件自愈: 旧镜像或容器重建后 apt 层丢失, 云端
+# 登录画面会黑屏 (2026-12-18 实测 VncUnavailable)。缺失才装,
+# 装失败只记日志不挡 sender; 新镜像 Dockerfile 已含, 直接跳过。
+if ! command -v Xvfb >/dev/null 2>&1 \
+   || ! command -v x11vnc >/dev/null 2>&1 \
+   || ! command -v websockify >/dev/null 2>&1 \
+   || [ ! -f /usr/share/novnc/core/rfb.js ]; then
+  echo "[musehub] noVNC components missing, installing..." >&2
+  if apt-get update \
+     && DEBIAN_FRONTEND=noninteractive apt-get install -y \
+          --no-install-recommends x11vnc novnc websockify xdotool xvfb; then
+    rm -rf /var/lib/apt/lists/*
+    echo "[musehub] noVNC components installed" >&2
+  else
+    echo "[musehub] noVNC install failed, login window unavailable" >&2
+  fi
+fi
 
 supervise sender python3 /work/owner_send_service.py &
 wait

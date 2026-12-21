@@ -5,11 +5,20 @@ services:
     init: true
     restart: unless-stopped
     ports:
+      # 18611: 管理后台 + 内网 API, 只在局域网用, 不要暴露公网
       - "18611:18611"
+      # 18612: 公网 API 白名单口, 只绑回环, 经 HTTPS 反向代理转发
       - "127.0.0.1:18612:18612"
     environment:
-      - TZ=Asia/Shanghai
-      - PMO_SEND_KEY=<自己生成至少32字随机字符>
+      # 时区: 按部署者所在地填, 如 Asia/Shanghai; 不填为 UTC
+      - TZ=${TZ:-UTC}
+      # 发送 Key (代码读 PMO_SEND_KEY): 自己生成至少 32 字随机字符填入,
+      # 或留空由服务首次启动自动生成并写入 musehub-data/send-key.txt
+      - PMO_SEND_KEY=${PMO_SEND_KEY:-}
+      # 可选 TTS (不配则 /tts 返回未配置): 上游为 OpenAI 兼容
+      # /v1/audio/speech 服务, 声线映射放 musehub-data/tts-voices.json
+      # - MUSEHUB_TTS_URL=https://<你的TTS服务地址>
+      # - MUSEHUB_TTS_KEY=<你的TTS服务Key>
     volumes:
       - ./musehub-data:/svcdata
       - ./deliveries:/deliveries
