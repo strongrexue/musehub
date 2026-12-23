@@ -1,4 +1,0 @@
-# 私聊听写后台转写（faster-whisper small/int8/CPU），隔离 venv
-# av 锁 16.1：19.x 删了 metadata_errors 参数，faster-whisper 1.2.1 解码必崩
-faster-whisper>=1.0
-av==16.1.0
