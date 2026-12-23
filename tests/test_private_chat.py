@@ -1955,6 +1955,33 @@ class NewMsgPillScrollAnchorTests(unittest.TestCase):
             ".filter(w => !w.querySelector('.im-filemedia'))", js)
 
 
+    def test_anchor_neighbor_keys_no_index_fallback(self):
+        """翻历史后锚点/底部横跳 (2026-12-23 真机复现):
+        锚点行 mid 变化 (delta 换 seq) 时旧代码按行序号
+        偏移兜底对到靠底行拽回底; 两段渲染各恢复一次
+        锚点误差累积。全局共享逻辑, 无成员特判。"""
+        import chats_page
+        js = chats_page.CHATS_JS
+        # 锚点带邻居多键, 找不到保位, 无序号偏移兜底
+        self.assertIn("anchorPts", js)
+        self.assertIn("[0, 1, -1, 2, -2, 3, -3]", js)
+        self.assertNotIn("anchorIdx + Math.max(0", js)
+        self.assertNotIn("oldRowCount", js)
+        # 旧渲染迟到媒体回调作废
+        self.assertIn("CHAT_RENDER_GEN", js)
+        self.assertIn("renderGen !== CHAT_RENDER_GEN", js)
+        # 同会话刷新保留旧段且只渲染一次
+        self.assertIn("function applyDetailKeepOlder", js)
+        self.assertIn("applyDetailKeepOlder(wid, sid, d)", js)
+        self.assertIn("applyDetailKeepOlder(wid, TARGET, d)", js)
+        self.assertIn("olderInfo.older.concat", js)
+        # 翻历史后 SSE/轮询不许再以 MSG_OFFSET 守卫跳过刷新
+        self.assertNotIn("MSG_OFFSET === 0) applyDetail", js)
+        # wid 类型归一, 同会话不误判切会话重置贴底
+        self.assertIn(
+            "String(CURRENT.worker_id) !== String(wid)", js)
+
+
 class OptionWidgetTests(unittest.TestCase):
     """官方选项按钮 (owner 2026-12-17): 后台只显文字。"""
 

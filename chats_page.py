@@ -14,7 +14,7 @@
 # 自动更新/提示刷新, 不再靠人记着手动刷新 (2026-12-23
 # 真机视频: 部署后旧页面还在跑, 上滑照跳)。改前端
 # 行为时递增, JS 侧 MH_PAGE_VERSION 必须同值。
-PAGE_VERSION = "20261223c"
+PAGE_VERSION = "20261223d"
 
 CHATS_CSS = """
 body:has(.im) .wrap{padding-bottom:16px}
@@ -874,7 +874,7 @@ font-size:13.5px;color:var(--muted);max-height:96px;overflow:hidden;margin-botto
 white-space:pre-wrap;word-break:break-word}
 .im-chat.swipe-back{transition:none;will-change:transform}
 .im-chat.swipe-return{transition:transform .18s ease}
-/* 通用液态玻璃顶栏: 头像+名字+绿点 / 额度胶囊+设置 */
+/* 启动器式液态玻璃顶栏: 头像+名字+绿点 / 额度胶囊+设置 */
 .im-head{position:relative;z-index:20}
 .im-quota-capsule{display:none}
 .im-online-dot{display:none}
@@ -1296,7 +1296,7 @@ except Exception:  # noqa: BLE001 - 弹窗模块缺失不拖垮私聊页
     pass
 
 CHATS_JS = r"""
-const MH_PAGE_VERSION = '20261223c';
+const MH_PAGE_VERSION = '20261223d';
 let WORKERS = [], META = {}, QUOTA = {}, CURRENT = null, MODE = {};
 let TARGET = '', PENDING = [], SENDING = false;
 /* 统一会话状态: {kind:'w',wid,sid}; null=纯列表态。
@@ -1431,18 +1431,18 @@ if(typeof avatarSpec === 'function'){
   };
 }
 function fmtTime(iso){
-  const p = localParts(iso);
+  const p = shanghaiParts(iso);
   if(!p) return iso ? String(iso).slice(5, 16).replace('T', ' ') : '';
   const hm = p.hour + ':' + p.minute;
-  if(fmtLocalDay(iso) === todayLocal()) return hm;
+  if(fmtShanghaiDay(iso) === todayShanghai()) return hm;
   return Number(p.month) + '月' + Number(p.day) + '日 ' + hm;
 }
 function dayLabel(iso){
-  const p = localParts(iso);
+  const p = shanghaiParts(iso);
   if(!p) return '';
-  const day = fmtLocalDay(iso);
-  if(day === todayLocal()) return '今天';
-  if(day === fmtLocalDay(Date.now() - 86400000)) return '昨天';
+  const day = fmtShanghaiDay(iso);
+  if(day === todayShanghai()) return '今天';
+  if(day === fmtShanghaiDay(Date.now() - 86400000)) return '昨天';
   return p.year + '年' + Number(p.month) + '月' + Number(p.day) + '日';
 }
 function qBarRow(label, pct, pctText, suffix){
@@ -1471,7 +1471,7 @@ function quotaBarHtml(wid){
     snap.weekly_reset_at);
   const weekPct = pct === null ? '—' : pct + '%';
   const weekSuffix = pct === null ? '暂无快照'
-    : (reset ? '重置 ' + fmtResetLocalTime(reset) : '');
+    : (reset ? '重置 ' + fmtResetShanghai(reset) : '');
   const extraPctText = extraPct !== null ? extraPct + '%' : '—';
   const extraSuffix = snap && snap.extra_left
     ? fmtExtraLeft(snap.extra_left, snap.extra_left_yi)
@@ -2540,6 +2540,10 @@ let CHAT_SCROLL_SUPPRESS_UNTIL = 0;
 /* 用户最近一次主动滚动时刻: 异步媒体撑高恢复锚点前先看它,
    用户已继续上滑就绝不把视图拽回旧锚点 (2026-12-23)。 */
 let CHAT_USER_SCROLL_AT = 0;
+/* 渲染代次: 旧渲染的媒体完成回调 (enrich 队列可能拖很久)
+   不许拿旧锚点恢复, 否则用户已读到别处又被拽回去
+   (2026-12-23 翻历史后锚点/底部反复横跳)。 */
+let CHAT_RENDER_GEN = 0;
 function chatDistBottom(box){
   return box.scrollHeight - box.scrollTop - box.clientHeight;
 }
@@ -2742,18 +2746,40 @@ function renderMessages(preserveScroll){
   // 滚动锚定 (owner 2026-12-16): 在底部贴底新消息可见;
   // 上翻历史按首个可见气泡锚定不跳。异步媒体撑高后由
   // enrichFileCards/图片 load 再贴底。
-  /* 锚点用行序号而非 bkey：短消息 bkey 大量重复，
-     querySelector 会命中更早同文气泡导致跳位。 */
-  let anchorIdx = -1, anchorOff = 0, anchorMid = '';
+  /* 锚点带邻居行多键 (2026-12-23 回底根治): 锚点行本身
+     的 mid 会变 (流式成稿换服务端 seq、pending 换历史条、
+     正文补全), 单键找不到时旧代码按行序号偏移兜底, 行数
+     一变就对到靠底的行把人拽回底。改记锚点及上下邻居
+     各自的 mid+偏移+同 mid 出现序, 恢复时按就近顺序找
+     还在的行对齐; 全找不到就保 scrollTop, 绝不乱跳。
+     全成员/全会话同一套共享逻辑, 无成员特判。 */
+  let anchorIdx = -1;
+  const anchorPts = [];
   const keepTop = box.scrollTop;
-  const oldRowCount = box.querySelectorAll('.im-row').length;
   if(!CHAT_STICK || preserveScroll){
     const top = box.getBoundingClientRect().top;
-    [...box.querySelectorAll('.im-row')].forEach((row, i) => {
+    const oldRows = [...box.querySelectorAll('.im-row')];
+    const seenMid = new Map();
+    const occ = oldRows.map(row => {
+      const mid = row.dataset.mid || '';
+      const n = seenMid.get(mid) || 0;
+      seenMid.set(mid, n + 1);
+      return n;
+    });
+    oldRows.forEach((row, i) => {
       if(anchorIdx >= 0) return;
       const r = row.getBoundingClientRect();
-      if(r.bottom > top){ anchorIdx = i; anchorOff = r.top - top; anchorMid = row.dataset.mid || ''; }
+      if(r.bottom > top) anchorIdx = i;
     });
+    if(anchorIdx >= 0){
+      [0, 1, -1, 2, -2, 3, -3].forEach(d => {
+        const i = anchorIdx + d;
+        if(i < 0 || i >= oldRows.length) return;
+        const row = oldRows[i];
+        anchorPts.push({mid: row.dataset.mid || '', occ: occ[i],
+          off: row.getBoundingClientRect().top - top});
+      });
+    }
   }
   /* 无变化不重建 (2026-12-18 回跳修复): 整表
      innerHTML 会销毁 video/img 反复加载塌陷; HTML 没变
@@ -2774,6 +2800,7 @@ function renderMessages(preserveScroll){
     savedWraps.get(k).push(w);
   });
   const renderAt = Date.now();
+  const renderGen = ++CHAT_RENDER_GEN;
   CHAT_RENDERING = true;
   CHAT_SCROLL_SUPPRESS_UNTIL = Date.now() + 400;
   box.innerHTML = html;
@@ -2784,19 +2811,30 @@ function renderMessages(preserveScroll){
       if(q && q.length) w.replaceWith(q.shift());
     });
   }
-  /* 翻页锚定 (owner 2026-12-16 翻页回底): prepend 后按
-     首个可见行序号偏移恢复, 异步媒体撑高再恢复同一锚点,
-     绝不走贴底。 */
+  /* 翻页锚定: 按锚点/邻居行 mid 对齐恢复, 绝不走贴底,
+     找不到就保位 (2026-12-23 回底根治, 见上)。 */
   const restoreAnchor = () => {
-    if(anchorIdx < 0){ box.scrollTop = keepTop; return; }
-    const rows = box.querySelectorAll('.im-row');
-    const row = (anchorMid && [...rows].find(r=>r.dataset.mid===anchorMid)) ||
-      rows[anchorIdx + Math.max(0, rows.length - oldRowCount)];
-    if(row){
+    if(anchorIdx < 0 || !anchorPts.length){
+      box.scrollTop = keepTop; return;
+    }
+    const rows = [...box.querySelectorAll('.im-row')];
+    const byMid = new Map();
+    rows.forEach(row => {
+      const mid = row.dataset.mid || '';
+      if(!byMid.has(mid)) byMid.set(mid, []);
+      byMid.get(mid).push(row);
+    });
+    for(const key of anchorPts){
+      const cands = byMid.get(key.mid) || [];
+      const row = cands[key.occ] ||
+        (cands.length === 1 ? cands[0] : null);
+      if(!row) continue;
       const top = box.getBoundingClientRect().top;
       CHAT_SCROLL_SUPPRESS_UNTIL = Date.now() + 400;
-      box.scrollTop += row.getBoundingClientRect().top - top - anchorOff;
-    }else box.scrollTop = keepTop;
+      box.scrollTop += row.getBoundingClientRect().top - top - key.off;
+      return;
+    }
+    box.scrollTop = keepTop;
   };
   if(preserveScroll){
     restoreAnchor();
@@ -2811,6 +2849,9 @@ function renderMessages(preserveScroll){
   }
   requestAnimationFrame(() => { CHAT_RENDERING = false; });
   const mediaSettled = () => {
+    /* 旧渲染的迟到回调作废: 新渲染已接管锚点
+       (2026-12-23 横跳根治)。 */
+    if(renderGen !== CHAT_RENDER_GEN) return;
     if(CHAT_STICK && !preserveScroll) chatStickBottom();
     /* 用户在本次渲染后已继续上滑: 不恢复旧锚点拽人
        (2026-12-23)。 */
@@ -3336,9 +3377,12 @@ async function fetchDetail(wid, sid, sync, peek){
   try{ return await run; }
   finally{ delete DETAIL_INFLIGHT[key]; }
 }
-function applyDetail(wid, sid, d){
+function applyDetail(wid, sid, d, olderInfo){
   sid = String(sid || '');
-  if(!CURRENT || CURRENT.worker_id !== wid || TARGET !== sid)
+  /* wid 类型归一: 数字/字符串 id 混传时同会话误判切会话,
+     贴底被重置拽回底 (全成员同一口径)。 */
+  if(!CURRENT || String(CURRENT.worker_id) !== String(wid) ||
+     TARGET !== sid)
     CHAT_STICK = true;
   ACTIVE = {kind:'w', wid:wid, sid:sid};
   CURRENT = d.conversation;
@@ -3348,10 +3392,49 @@ function applyDetail(wid, sid, d){
     JSON.stringify({wid, sid})); }catch(e){}
   if(!protoOn()) TARGET = '';
   MSG_OFFSET = 0;
+  /* 旧段先合并再渲染: 两段渲染各恢复一次锚点会误差累积
+     下漂/横跳 (2026-12-23), 只渲染一次。 */
+  if(olderInfo && olderInfo.older && olderInfo.older.length){
+    CURRENT.messages = olderInfo.older.concat(
+      CURRENT.messages || []);
+    MSG_OFFSET = olderInfo.offset;
+  }
   reconcilePendingFromHistory(wid, sid,
     (CURRENT && CURRENT.messages) || []);
   renderMode(); renderDetail(); if(CHAT_STICK) clearCurrentUnread(); loadAvatar(wid); connectEvents(wid);
   if(typeof maybeAutoDrawer === 'function') maybeAutoDrawer();
+}
+/* 同会话刷新保留已翻出的旧消息 (2026-12-23 回底根治):
+   详情接口只回最新 50 条, 直接 applyDetail 会把翻历史
+   加载的旧段整段丢掉, 高度塌陷、scrollTop 被钳到底部,
+   看着就是上滑被拽回底。轮询/SSE/后台刷新全走这里,
+   全成员全会话同一口径。 */
+function applyDetailKeepOlder(wid, sid, d){
+  const same = CURRENT &&
+    String(CURRENT.worker_id) === String(wid) &&
+    TARGET === String(sid || '');
+  const keepOffset = same ? MSG_OFFSET : 0;
+  const prevMsgs = same ? (CURRENT.messages || []) : [];
+  if(keepOffset > 0 && prevMsgs.length){
+    const msgs = (d.conversation && d.conversation.messages) || [];
+    const firstSeq = +(msgs[0] || {}).seq || Infinity;
+    /* 只保留服务端首条之前的旧段: delta 本地条在尾部,
+       整表 filter 会把它搬到顶部、锚点上方高度逐轮增长
+       视图下漂 (2026-12-23)。 */
+    const cut = prevMsgs.findIndex(m =>
+      msgs.length && msgId(m) === msgId(msgs[0]));
+    const head = cut >= 0 ? prevMsgs.slice(0, cut) : prevMsgs;
+    const older = head.filter(m =>
+      !msgs.some(x => msgId(x) === msgId(m) ||
+        (!m.seq && String(x.text || '').trim() &&
+         String(x.text || '').trim() ===
+           String(m.text || '').trim())) &&
+      ((+m.seq || 0) < firstSeq || !m.seq));
+    applyDetail(wid, sid, d,
+      {older: older, offset: keepOffset});
+    return;
+  }
+  applyDetail(wid, sid, d);
 }
 function prefetchSideDetails(wid){
   // 当前成员主会话+全部旁聊预取进前端缓存, 切换不重拉
@@ -3425,16 +3508,7 @@ setInterval(async () => {
       (m.incomplete ? 1 : 0)).join(',');
     const changed = _sig(msgs) !== _sig(prevMsgs);
     if(freshMsgs.length || changed){
-      const keepOffset = MSG_OFFSET;
-      const older = keepOffset>0 ? prevMsgs.filter(m =>
-        !msgs.some(x=>msgId(x)===msgId(m)) &&
-        ((+m.seq||0) < (+(msgs[0]||{}).seq||Infinity))) : [];
-      applyDetail(wid, sid, d);
-      if(older.length){
-        CURRENT.messages = older.concat(CURRENT.messages||[]);
-        MSG_OFFSET = keepOffset;
-        renderMessages(true);
-      }
+      applyDetailKeepOlder(wid, sid, d);
       if(freshMsgs.length) noteNewMessages(freshMsgs.length);
       else updateNewPill();
     }
@@ -3503,8 +3577,8 @@ function handleStreamEvent(wid, ev){
     // 订阅就绪/缺口追赶完成: 强制增量刷新当前会话,
     // 补齐订阅前产生的消息 (owner 2026-12-16 23:28)。
     if(mine) fetchDetail(wid, TARGET, true).then(d => {
-      if(CURRENT && CURRENT.worker_id === wid &&
-         MSG_OFFSET === 0) applyDetail(wid, TARGET, d);
+      if(CURRENT && String(CURRENT.worker_id) === String(wid))
+        applyDetailKeepOlder(wid, TARGET, d);
       updateNewPill();
     }).catch(() => {});
     return;
@@ -3535,8 +3609,8 @@ function handleStreamEvent(wid, ev){
     }
     // 附件/成稿即时刷新当前会话
     fetchDetail(wid, TARGET, true).then(d => {
-      if(CURRENT && CURRENT.worker_id === wid && MSG_OFFSET === 0)
-        applyDetail(wid, TARGET, d);
+      if(CURRENT && String(CURRENT.worker_id) === String(wid))
+        applyDetailKeepOlder(wid, TARGET, d);
       updateNewPill();
     }).catch(() => {});
   }else if(false){
@@ -3560,12 +3634,10 @@ async function loadDetail(wid, sessionId){
     applyDetail(wid, sid, cached);
     // 后台刷新: 回来时仍在同一会话才更新画面
     fetchDetail(wid, sid, true).then(d => {
-      if(CURRENT && CURRENT.worker_id === wid && TARGET === sid &&
-         detailSig(d) !== detailSig({conversation: CURRENT})){
-        const keepOffset = MSG_OFFSET;
-        applyDetail(wid, sid, d);
-        MSG_OFFSET = keepOffset;
-      }
+      if(CURRENT && String(CURRENT.worker_id) === String(wid) &&
+         TARGET === sid &&
+         detailSig(d) !== detailSig({conversation: CURRENT}))
+        applyDetailKeepOlder(wid, sid, d);
     }).catch(() => {});
     prefetchSideDetails(wid);
     return;
@@ -3584,12 +3656,10 @@ async function loadDetail(wid, sessionId){
   }
   applyDetail(wid, sid, d);
   fetchDetail(wid, sid, true).then(d2 => {
-    if(CURRENT && CURRENT.worker_id === wid && TARGET === sid &&
-       detailSig(d2) !== detailSig({conversation: CURRENT})){
-      const keepOffset = MSG_OFFSET;
-      applyDetail(wid, sid, d2);
-      MSG_OFFSET = keepOffset;
-    }
+    if(CURRENT && String(CURRENT.worker_id) === String(wid) &&
+       TARGET === sid &&
+       detailSig(d2) !== detailSig({conversation: CURRENT}))
+      applyDetailKeepOlder(wid, sid, d2);
   }).catch(() => {});
   prefetchSideDetails(wid);
   if(wid === 'leader'){
@@ -3845,8 +3915,9 @@ async function refreshEntryDetail(entry){
   try{
     const d = await fetchDetail(entry.worker_id,
       entry.session_id || '', true);
-    if(entryIsCurrent(entry) && MSG_OFFSET === 0)
-      applyDetail(entry.worker_id, entry.session_id || '', d);
+    if(entryIsCurrent(entry))
+      applyDetailKeepOlder(entry.worker_id,
+        entry.session_id || '', d);
   }catch(e){ /* 轮询兜底刷新 */ }
 }
 function finishSent(entry, d){
@@ -3905,9 +3976,9 @@ async function checkEntryHistory(entry){
     const msgs = (d.conversation && d.conversation.messages) || [];
     reconcilePendingFromHistory(entry.worker_id,
       entry.session_id || '', msgs);
-    if(entryIsCurrent(entry) && MSG_OFFSET === 0 &&
-       !PENDING.includes(entry))
-      applyDetail(entry.worker_id, entry.session_id || '', d);
+    if(entryIsCurrent(entry) && !PENDING.includes(entry))
+      applyDetailKeepOlder(entry.worker_id,
+        entry.session_id || '', d);
   }catch(e){ /* 状态轮询继续 */ }
 }
 async function pollSendStatus(entry){
@@ -4466,7 +4537,7 @@ async function moreMemberDetail(){
       '<div class="qremain">剩 ' +
       (remain === null ? '—' : remain + '%') +
       '<div class="qsub">' + (reset
-        ? '重置 ' + esc(fmtResetLocalTime(reset)) : '重置时间未知') +
+        ? '重置 ' + esc(fmtResetShanghai(reset)) : '重置时间未知') +
       '</div></div></div>' +
       '<div class="qbar"><i class="' + barCls + '" style="width:' +
       (used === null ? 0 : Math.min(100, Math.max(0, used))) +
@@ -4476,8 +4547,8 @@ async function moreMemberDetail(){
       level + '</div><div class="d">周额度已用 ' +
       (used === null ? '—' : used + '%') + '</div></div>' +
       '<div class="qcell"><div class="k">重置时间</div><div class="v">' +
-      (reset ? esc(fmtResetLocalTime(reset)) : '—') +
-      '</div><div class="d">本地时区</div></div>' +
+      (reset ? esc(fmtResetShanghai(reset)) : '—') +
+      '</div><div class="d">Asia/Shanghai</div></div>' +
       '<div class="qcell"><div class="k">账号状态</div><div class="v">' +
       esc(w.status || '—') + '</div><div class="d">' +
       (sessPresent ? '已登录' : '会话缺失') +
@@ -4496,7 +4567,7 @@ async function moreMemberDetail(){
       (extraPct === null ? 0 : Math.min(100, Math.max(0, extraPct))) +
       '%"></i></div><div class="qsub" style="margin-top:7px">剩余 ' +
       (exactYi || '—') + (fetched
-        ? ' · 更新 ' + esc(fmtLocalTime(fetched)) : '') +
+        ? ' · 更新 ' + esc(fmtShanghai(fetched)) : '') +
       (snap && snap.stale ? ' · 数据已过期' : '') +
       (snap && snap.ok === false ? ' · 本次抓取失败，显示上次成功值' : '') +
       '</div><div style="padding:10px 0 0">' +
@@ -5596,7 +5667,7 @@ async function doForward(targetWid, sessionId, sessionLabel){
         String(payload.source_worker_id) === String(targetWid);
       if(payload.source_worker_id && !sameMember){
         // 直传: 源 workspace 字节直写目标 workspace, 不经
-        // 服务器; 失败明确报错, 不拼文件名路径假装转发成功。
+        // NAS; 失败明确报错, 不拼文件名路径假装转发成功。
         const d = await api('/admin/api/chats/' +
           encodeURIComponent(payload.source_worker_id) +
           '/forward-file', {method:'POST', body: JSON.stringify({
