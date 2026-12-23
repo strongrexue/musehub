@@ -15,6 +15,7 @@ Docker 容器日志由 compose json-file 轮转封顶（10m x 3）。
 import json
 import logging
 import os
+import shutil
 import threading
 import time
 
@@ -36,6 +37,67 @@ CACHE_POLICIES = [
     ("chat-media-cache", 128 * MB, 7 * DAY),
     ("avatars", 96 * MB, 30 * DAY),
 ]
+# env 自定义缓存目录 (与 private_chat/works_wall 的 env 名对齐, 两种
+# 前缀都认): 设了就管实际路径, 不设走 DATA_DIR 下默认目录。
+CACHE_ENV_VARS = {
+    "chat-media-cache": ("PMO_CHAT_MEDIA_CACHE",
+                         "MUSEHUB_CHAT_MEDIA_CACHE"),
+    "chat-thumbs": ("PMO_CHAT_THUMB_CACHE",
+                    "MUSEHUB_CHAT_THUMB_CACHE"),
+    "works-thumbs": ("PMO_WORKS_THUMB_DIR",
+                     "MUSEHUB_WORKS_THUMB_DIR"),
+}
+# 旧版缓存写在容器 /tmp (守护管不到、重建即丢); 巡检时收编进
+# 受管目录再封顶, 历史图不丢、超限部分按策略淘汰。
+LEGACY_CACHE_DIRS = {
+    "chat-media-cache": "/tmp/musehub-chat-media-cache",
+    "chat-thumbs": "/tmp/musehub-chat-thumbs",
+    "works-thumbs": "/tmp/musehub-works-thumbs",
+}
+
+
+def _cache_root(data_dir, rel):
+    for var in CACHE_ENV_VARS.get(rel, ()):
+        val = os.environ.get(var)
+        if val:
+            return val
+    return os.path.join(data_dir, rel)
+
+
+def _migrate_legacy_cache(rel, root, cap=0, ttl=0, now=None):
+    """把旧 /tmp 缓存文件搬进受管目录 (保 mtime), 返回搬动文件数。"""
+    legacy = LEGACY_CACHE_DIRS.get(rel)
+    if not legacy or os.path.realpath(legacy) == os.path.realpath(root):
+        return 0
+    if not os.path.isdir(legacy):
+        return 0
+    # 先在旧目录按同一封顶淘汰, 只搬保留部分 (旧缓存可能数 GB)
+    if cap or ttl:
+        _prune_dir(legacy, cap, ttl,
+                   time.time() if now is None else now)
+    moved = 0
+    for path, size, mtime in list(_iter_files(legacy)):
+        dest = os.path.join(root, os.path.relpath(path, legacy))
+        try:
+            if os.path.exists(dest):
+                os.unlink(path)
+                continue
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            shutil.move(path, dest)  # /tmp 与数据卷可能跨文件系统
+            os.utime(dest, (mtime, mtime))
+            moved += 1
+        except OSError:
+            continue
+    for dirpath, dirnames, _ in os.walk(legacy, topdown=False):
+        try:
+            os.rmdir(dirpath)
+        except OSError:
+            pass
+    if moved:
+        log.info("storage guard: migrated %d legacy %s files to %s",
+                 moved, rel, root)
+    return moved
+
 PROFILE_CACHE_DIRS = {
     "Cache", "Code Cache", "GPUCache", "DawnCache", "ShaderCache",
     "GrShaderCache", "CacheStorage", "blob_storage",
@@ -322,7 +384,8 @@ def run_once(data_dir=None, now=None):
     total_freed = 0
     total_removed = 0
     for rel, cap, ttl in CACHE_POLICIES:
-        root = os.path.join(data_dir, rel)
+        root = _cache_root(data_dir, rel)
+        _migrate_legacy_cache(rel, root, cap, ttl, now)
         before, after, freed, removed = _prune_dir(
             root, cap, ttl, now)
         caches[rel] = {"before": before, "after": after,

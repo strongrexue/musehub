@@ -102,5 +102,63 @@ class StorageGuardTests(unittest.TestCase):
         self.assertLess(len(kept), 200)
 
 
+    def test_cache_defaults_align_with_guard_policies(self):
+        # 缓存写入路径必须与守护策略目录对齐, 不许再写 /tmp
+        here = os.path.join(os.path.dirname(__file__), "..")
+        for name in ("private_chat.py", "works_wall.py"):
+            src = open(os.path.join(here, name),
+                       encoding="utf-8").read()
+            self.assertNotIn("/tmp/musehub-", src, name)
+        pc = open(os.path.join(here, "private_chat.py"),
+                  encoding="utf-8").read()
+        self.assertIn("/svcdata/chat-media-cache", pc)
+        self.assertIn("/svcdata/chat-thumbs", pc)
+        ww = open(os.path.join(here, "works_wall.py"),
+                  encoding="utf-8").read()
+        self.assertIn("/svcdata/works-thumbs", ww)
+        rels = {rel for rel, _, _ in sg.CACHE_POLICIES}
+        self.assertTrue({"chat-media-cache", "chat-thumbs",
+                         "works-thumbs"} <= rels)
+
+    def test_legacy_tmp_cache_migrated_and_capped(self):
+        legacy = os.path.join(self.data, "legacy-media")
+        _write(os.path.join(legacy, "w1", "new.png"), 100, 0,
+               self.now)
+        _write(os.path.join(legacy, "w1", "old.png"), 100, 30,
+               self.now)
+        old_legacy = dict(sg.LEGACY_CACHE_DIRS)
+        sg.LEGACY_CACHE_DIRS["chat-media-cache"] = legacy
+        try:
+            state = sg.run_once(self.data, self.now)
+        finally:
+            sg.LEGACY_CACHE_DIRS.clear()
+            sg.LEGACY_CACHE_DIRS.update(old_legacy)
+        root = os.path.join(self.data, "chat-media-cache")
+        self.assertTrue(os.path.exists(
+            os.path.join(root, "w1", "new.png")))
+        # 30 天超 7 天 TTL, 收编后按策略淘汰
+        self.assertFalse(os.path.exists(
+            os.path.join(root, "w1", "old.png")))
+        self.assertFalse(os.path.exists(legacy))
+        self.assertEqual(
+            state["caches"]["chat-media-cache"]["after"], 100)
+
+    def test_env_custom_cache_dir_is_pruned(self):
+        custom = os.path.join(self.data, "custom-media")
+        _write(os.path.join(custom, "hot.png"), 100, 0, self.now)
+        _write(os.path.join(custom, "old.png"), 100, 30, self.now)
+        os.environ["PMO_CHAT_MEDIA_CACHE"] = custom
+        try:
+            state = sg.run_once(self.data, self.now)
+        finally:
+            del os.environ["PMO_CHAT_MEDIA_CACHE"]
+        self.assertTrue(os.path.exists(
+            os.path.join(custom, "hot.png")))
+        self.assertFalse(os.path.exists(
+            os.path.join(custom, "old.png")))
+        self.assertEqual(
+            state["caches"]["chat-media-cache"]["after"], 100)
+
+
 if __name__ == "__main__":
     unittest.main()

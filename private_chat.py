@@ -5084,7 +5084,7 @@ def register_private_chat_admin(app, ctx):
             # 经 fs.raw 取字节落缓存, 下次直读; 失败才 404。
             cache_dir = os.path.join(
                 os.environ.get("PMO_CHAT_MEDIA_CACHE",
-                               "/tmp/musehub-chat-media-cache"),
+                               "/svcdata/chat-media-cache"),
                 re.sub(r"[^A-Za-z0-9_-]", "_", str(wid)))
             # 缓存键含完整请求路径哈希, 通用名不串图。
             _digest = hashlib.sha256(
@@ -5174,7 +5174,7 @@ def register_private_chat_admin(app, ctx):
                     f"{wid}|{name}|{st.st_mtime_ns}|{st.st_size}"
                     .encode()).hexdigest()[:24]
                 tdir = os.environ.get(
-                    "PMO_CHAT_THUMB_CACHE", "/tmp/musehub-chat-thumbs")
+                    "PMO_CHAT_THUMB_CACHE", "/svcdata/chat-thumbs")
                 os.makedirs(tdir, exist_ok=True)
                 tpath = os.path.join(tdir, digest + ".webp")
                 if not os.path.isfile(tpath):
