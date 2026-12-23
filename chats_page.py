@@ -14,7 +14,7 @@
 # 自动更新/提示刷新, 不再靠人记着手动刷新 (2026-12-23
 # 真机视频: 部署后旧页面还在跑, 上滑照跳)。改前端
 # 行为时递增, JS 侧 MH_PAGE_VERSION 必须同值。
-PAGE_VERSION = "20261223d"
+PAGE_VERSION = "20261223e"
 
 CHATS_CSS = """
 body:has(.im) .wrap{padding-bottom:16px}
@@ -1210,9 +1210,9 @@ aria-label="发送私聊消息"><svg viewBox="0 0 24 24" fill="none" stroke="cur
 <button type="button" data-plus="task">📋 派任务</button>
 </div>
 <input type="file" id="cameraInput" accept="image/*" capture="environment">
-<input type="file" id="photoInput" accept="image/*">
-<input type="file" id="videoInput" accept="video/*">
-<input type="file" id="fileInput">
+<input type="file" id="photoInput" accept="image/*" multiple>
+<input type="file" id="videoInput" accept="video/*" multiple>
+<input type="file" id="fileInput" multiple>
 </div>
 </div>
 <div class="im-selectbar" id="selectBar">
@@ -1296,7 +1296,7 @@ except Exception:  # noqa: BLE001 - 弹窗模块缺失不拖垮私聊页
     pass
 
 CHATS_JS = r"""
-const MH_PAGE_VERSION = '20261223d';
+const MH_PAGE_VERSION = '20261223e';
 let WORKERS = [], META = {}, QUOTA = {}, CURRENT = null, MODE = {};
 let TARGET = '', PENDING = [], SENDING = false;
 /* 统一会话状态: {kind:'w',wid,sid}; null=纯列表态。
@@ -2139,15 +2139,34 @@ function messageFiles(m){
      【附件】行 (goals.png 一图两卡, owner 2026-12-17):
      有完整路径时同名纯文件名/通用名副本全去掉, 图片视频音频
      文件全局同口径; 无路径时按文件名只留一张卡。 */
-  const pathNames = new Set(raw
-    .filter(f => f.stored_name.includes('/'))
+  const pathFiles = raw.filter(f =>
+    f.stored_name.includes('/'));
+  const pathNames = new Set(pathFiles
     .map(f => f.name.toLowerCase()));
   const out = [], seen = new Set();
   raw.forEach(f => {
     const hasPath = f.stored_name.includes('/');
+    /* 文件入口上传回显双份 (2026-12-23): 附件以
+       inbox-<时间>-<随机>-原名 路径报一份, 正文【附件】
+       原名又报一份, 只认同名去重对不上, 原名那份直读
+       失败成大白文件卡。路径 basename 以 -原名/_原名
+       结尾即同一文件, 只留路径份并恢复原名显示;
+       图片/视频/文件全格式同口径, 全成员同一套。 */
+    const twin = !hasPath && pathFiles.find(x => {
+      const bn = x.name.toLowerCase(), pn = f.name.toLowerCase();
+      return bn === pn || bn.endsWith('-' + pn) ||
+        bn.endsWith('_' + pn);
+    });
+    if(twin){
+      const kept = out.find(x =>
+        x.stored_name.toLowerCase() ===
+        twin.stored_name.toLowerCase()) || twin;
+      if(kept.name !== f.name) kept.name = f.name;
+      if(!kept.size && f.size) kept.size = f.size;
+      return;
+    }
     if(!hasPath && pathNames.size &&
-       (pathNames.has(f.name.toLowerCase()) ||
-        /^(image|file|video|audio)\.[a-z0-9]+$/i.test(f.name)))
+       /^(image|file|video|audio)\.[a-z0-9]+$/i.test(f.name))
       return;
     const key = f.stored_name.toLowerCase();
     if(seen.has(key)){
@@ -4420,8 +4439,12 @@ document.addEventListener('keydown', ev => {
 
 ['fileInput','cameraInput','photoInput','videoInput'].forEach(id => {
   const el = document.getElementById(id);
-  if(el) el.addEventListener('change', ev => {
-    uploadFile(ev.target.files[0]); ev.target.value = '';
+  if(el) el.addEventListener('change', async ev => {
+    /* 文件/照片/视频入口多选同等对待 (2026-12-23):
+       逐个顺序上传保序, 图片类走文件入口也正常预览。 */
+    const files = [...(ev.target.files || [])];
+    ev.target.value = '';
+    for(const f of files) await uploadFile(f);
   });
 });
 document.addEventListener('click', ev => {

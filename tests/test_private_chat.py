@@ -1297,7 +1297,31 @@ const video = messageFiles({
     {name: 'video.mp4', stored_name: 'video.mp4'}]});
 const bare = messageFiles({text: '', file: 'a.png',
   attachments: [{name: 'a.png', stored_name: 'a.png'}]});
-console.log(JSON.stringify({image, video, bare,
+const ownerMulti = messageFiles({
+  text: '这种不是吗？\\n\\n' +
+    '【附件】干活动图2.webp（sandbox://workspace/user/files/' +
+    'inbox-20261223204108-2dde93-干活动图2.webp）\\n\\n' +
+    '【附件】photo.jpg（sandbox://workspace/user/files/' +
+    'inbox-20261223204119-0e1946-photo.jpg）\\n\\n' +
+    '【附件】clip.mp4（sandbox://workspace/user/files/' +
+    'inbox-20261223204125-5f2a95-clip.mp4）\\n\\n' +
+    '【附件】notes.pdf（sandbox://workspace/user/files/' +
+    'inbox-20261223204131-aa11bb-notes.pdf）',
+  file: 'inbox-20261223204108-2dde93-干活动图2.webp',
+  attachments: [
+    {name: 'inbox-20261223204108-2dde93-干活动图2.webp',
+     stored_name: 'workspace/user/files/' +
+       'inbox-20261223204108-2dde93-干活动图2.webp'},
+    {name: 'inbox-20261223204119-0e1946-photo.jpg',
+     stored_name: 'workspace/user/files/' +
+       'inbox-20261223204119-0e1946-photo.jpg'},
+    {name: 'inbox-20261223204125-5f2a95-clip.mp4',
+     stored_name: 'workspace/user/files/' +
+       'inbox-20261223204125-5f2a95-clip.mp4'},
+    {name: 'inbox-20261223204131-aa11bb-notes.pdf',
+     stored_name: 'workspace/user/files/' +
+       'inbox-20261223204131-aa11bb-notes.pdf'}]});
+console.log(JSON.stringify({image, video, bare, ownerMulti,
   imageHtml: mediaCardHtml('image', 'u', 'goals.png'),
   videoHtml: mediaCardHtml('video', 'u', 'clip.mp4', 'p')}));
 """
@@ -1313,6 +1337,20 @@ console.log(JSON.stringify({image, video, bare,
         self.assertEqual(got["video"][0]["stored_name"],
                          "workspace/out/clip.mp4")
         self.assertEqual(len(got["bare"]), 1, got)
+        # 文件入口多选上传回显: inbox 前缀路径份+【附件】原名
+        # 份只留一条, 显示名恢复原名 (webp/jpg/视频/文件同口径)
+        self.assertEqual(
+            [f["name"] for f in got["ownerMulti"]],
+            ["干活动图2.webp", "photo.jpg", "clip.mp4",
+             "notes.pdf"], got)
+        self.assertTrue(all(
+            f["stored_name"].startswith("workspace/user/files/inbox-")
+            for f in got["ownerMulti"]), got)
+        # 文件/照片/视频入口均多选
+        for fid in ("fileInput", "photoInput", "videoInput"):
+            self.assertRegex(
+                chats_page.CHATS_BODY,
+                r'id="%s"[^>]*multiple' % fid)
         self.assertNotIn("im-filecard", got["imageHtml"])
         self.assertNotIn("im-filecard", got["videoHtml"])
 
