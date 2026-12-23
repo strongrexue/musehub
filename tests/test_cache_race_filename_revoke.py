@@ -3,7 +3,7 @@
 - fleet_extras 四缓存共享原子 JSON 写并发 (不报错/不留 tmp/JSON 合法)
 - admin 中文文件名 helper (参考视频.mp4.001 不变下划线)
 - works_wall 缩略图 tmp 唯一
-- owner 群令牌撤销 / keepalive / 公网日志过滤 / health 非空
+- owner keepalive / 公网日志过滤 / health 非空
 假数据临时目录, 不碰真实环境/网络/服务器。
 运行: PYTHONPATH=/tmp/pylibs:$PWD python3 -m unittest \
     tests.test_cache_race_filename_revoke -v
@@ -36,9 +36,7 @@ for _k, _v in {
     "DELIVERIES_DIR": DELIVERIES,
     "PMO_ADMIN_SETTINGS_FILE": os.path.join(TMP, "admin-settings.json"),
     "PMO_ADMIN_SESSIONS_FILE": os.path.join(TMP, "admin-sessions.json"),
-    "PMO_GROUP_FILE_TOKEN_FILE": os.path.join(TMP, "group-file-tokens.json"),
     "PMO_CHAT_FILE_TOKEN_FILE": os.path.join(TMP, "chat-file-tokens.json"),
-    "MUSEHUB_GROUP_CHAT_FILE": os.path.join(TMP, "group-chats.json"),
     "PMO_PUBLIC_URL": "https://musehub.example.invalid:18443",
     "PMO_ACCESS_MODE": "direct",
 }.items():
@@ -164,7 +162,7 @@ class SafeFilenameTest(unittest.TestCase):
         src = _src("admin.py")
         self.assertNotIn(r"\\u4e00", src)
         self.assertNotIn("u4e00", src)
-        self.assertEqual(src.count("_safe_member_filename(name)"), 3)
+        self.assertEqual(src.count("_safe_member_filename(name)"), 2)
 
 
 class WorksThumbTmpTest(unittest.TestCase):
@@ -175,46 +173,7 @@ class WorksThumbTmpTest(unittest.TestCase):
         self.assertNotIn('tmp = f"{cache_path}.tmp-{os.getpid()}"', src)
 
 
-class OwnerRevokeKeepaliveLogTest(unittest.TestCase):
-    def setUp(self):
-        self._old_token_file = svc._GROUP_FILE_TOKEN_FILE
-        self.token_file = os.path.join(TMP, "revoke-tokens.json")
-        svc._GROUP_FILE_TOKEN_FILE = self.token_file
-        self.addCleanup(
-            setattr, svc, "_GROUP_FILE_TOKEN_FILE", self._old_token_file)
-
-    def test_revoke_group_file_tokens(self):
-        seed = {
-            "a" * 64: {"group_id": "g1", "worker_id": "1",
-                       "expires_at": 9999999999},
-            "b" * 64: {"group_id": "g1", "worker_id": "2",
-                       "expires_at": 9999999999},
-            "c" * 64: {"group_id": "g2", "worker_id": "1",
-                       "expires_at": 9999999999},
-            "d" * 64: "malformed",
-        }
-        with open(self.token_file, "w") as f:
-            json.dump(seed, f)
-        with self.assertLogs("pmo-owner-dispatch", level="INFO") as cm:
-            self.assertEqual(svc._revoke_group_file_tokens("g1"), 2)
-        joined = "\n".join(cm.output)
-        self.assertNotIn("a" * 64, joined)  # 日志不记哈希/token
-        self.assertNotIn("b" * 64, joined)
-        with open(self.token_file) as f:
-            left = json.load(f)
-        self.assertEqual(sorted(left), ["c" * 64, "d" * 64])
-        self.assertEqual(svc._revoke_group_file_tokens("g1"), 0)
-        self.assertEqual(svc._revoke_group_file_tokens(""), 0)
-        self.assertEqual(svc._revoke_group_file_tokens(None), 0)
-        with open(self.token_file) as f:  # 空撤销不误删
-            self.assertEqual(sorted(json.load(f)), ["c" * 64, "d" * 64])
-        leftovers = [n for n in os.listdir(TMP) if n.endswith(".tmp")]
-        self.assertEqual(leftovers, [])
-
-    def test_admin_injects_revoke_fn(self):
-        self.assertIn('_ctx["revoke_group_file_tokens_fn"]',
-                      _src("admin.py"))
-
+class OwnerKeepaliveLogTest(unittest.TestCase):
     def test_keepalive_both_listeners(self):
         self.assertEqual(_src("owner_send_service.py").count(
             "timeout_keep_alive=75"), 2)

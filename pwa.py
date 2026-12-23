@@ -181,7 +181,7 @@ PWA_SCRIPT = r"""
   if(!matchMedia('(max-width: 900px)').matches &&
      !/Android|iPhone|iPad/i.test(navigator.userAgent)) return;
   // 只在总览/登录页内嵌提示，私聊等操作页不弹、不遮挡输入区
-  if(!/^\/(admin\/(overview|chats|groups))?$/.test(location.pathname) &&
+  if(!/^\/(admin\/(overview|chats))?$/.test(location.pathname) &&
      location.pathname !== '/admin/login') return;
   var KEY = 'musehub-pwa-dismissed';
   var PKEY = 'musehub-push-dismissed';
@@ -450,7 +450,7 @@ PWA_SCRIPT = r"""
 MANIFEST = {
     "name": "musehub 管理后台",
     "short_name": "musehub",
-    "description": "musehub 聊天：私聊与群聊，配置在电脑端完成。",
+    "description": "musehub 聊天：私聊，配置在电脑端完成。",
     "id": "/admin/chats",
     "start_url": "/admin/chats",
     "scope": "/",
@@ -469,9 +469,6 @@ MANIFEST = {
     ],
     "shortcuts": [
         {"name": "私聊", "short_name": "私聊", "url": "/admin/chats",
-         "icons": [{"src": "/pwa-icon-192.png", "sizes": "192x192",
-                    "type": "image/png"}]},
-        {"name": "群聊", "short_name": "群聊", "url": "/admin/chats",
          "icons": [{"src": "/pwa-icon-192.png", "sizes": "192x192",
                     "type": "image/png"}]},
     ],

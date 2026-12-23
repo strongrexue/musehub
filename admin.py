@@ -1738,18 +1738,12 @@ def register_admin(app, g):
         register_memory_admin(app, _ctx)
     except Exception as e:  # noqa: BLE001
         log.warning("memory admin unavailable: %s", e)
-    # ---------- 私聊/群聊 ----------
+    # ---------- 私聊 ----------
     try:
         from private_chat import register_private_chat_admin
         _ctx = _phase2_ctx()
         _ctx["get_workers"] = get_account_members
         _ctx["dispatch_fn"] = _member_dispatch_fn
-        # 群选项卡私聊点选镜像: group_chat 注册后填 holder。
-        g["_OPTION_MIRROR"] = {}
-        _ctx["option_choice_fn"] = (
-            lambda wid, sid, text:
-            (g.get("_OPTION_MIRROR") or {}).get("fn")
-            and g["_OPTION_MIRROR"]["fn"](wid, sid, text))
         _mgr = g.get("MANAGER")
         _ctx["leader_history_provider"] = (
             _mgr.read_leader_history if _mgr is not None else None)
@@ -1874,7 +1868,7 @@ def register_admin(app, g):
                 "sha256": digest, "direct": True}}
         _ctx["direct_forward_fn"] = _direct_forward
 
-        # 字节直写成员工作区 (只留群聊文件落 服务器, 2026-12-18):
+        # 字节直写成员工作区 (私聊附件不落 服务器, 2026-12-18):
         # 私聊老板上传附件不再落交付目录, 经内存直写目标成员
         # workspace/user/files/, 返回 direct 引用随消息派发。
         def _direct_write(target_wid, name, data):
@@ -1924,147 +1918,20 @@ def register_admin(app, g):
     except Exception as e:  # noqa: BLE001
         log.warning("private chat admin unavailable: %s", e)
 
-    # ---------- 群聊 (2026-12-17 owner: 入群自动专用旁聊
-    # + @ 共享上下文 + 转派单; 群讨论不登记任务) ----------
+    # ---------- 审批卡 (2026-12-22 owner 加回私聊: 渲染待批卡,
+    # 老板手动点决定转发协议层, 绝不自动批准) ----------
     try:
-        from group_chat import register_group_chat_admin
+        from approval_cards import register_approval_admin
         _ctx = _phase2_ctx()
-        _ctx["get_members"] = get_all_members
-        _ctx["deliveries_dir"] = g.get("DELIVERIES_DIR")
-        _gmanager = g.get("MANAGER")
-        _gproto = g.get("_proto_sidecar")
-
-        def _group_proxy(wid):
-            if str(wid) == "leader" and callable(
-                    g.get("leader_proxy")):
-                return g["leader_proxy"]()
-            cfg = (get_all_members() or {}).get(str(wid)) or {}
-            return __import__("global_proxy").effective_proxy(cfg)
-
-        def _group_create_session(wid, title):
-            if _gproto is None or _gmanager is None:
-                return {"ok": False, "detail": "协议不可用"}
-            return _gproto.create_session(
-                wid,
-                fetch_cookies=lambda w: _gmanager.fetch_cookies(w),
-                proxy=_group_proxy(wid), title=title, enabled=True,
-                priority=1)
-
-        def _group_archive_session(wid, session_id):
-            if _gproto is None or _gmanager is None:
-                return {"ok": False}
-            return _gproto.archive_session(
-                wid, session_id,
-                fetch_cookies=lambda w: _gmanager.fetch_cookies(w),
-                proxy=_group_proxy(wid), enabled=True)
-
-        def _group_send(wid, message, session_id):
-            if _gproto is None or _gmanager is None:
-                return {"ok": False, "detail": "协议不可用"}
-            expect_atts = any(k in str(message or "") for k in (
-                "生成", "图片", "图", "视频", "音频", "文件",
-                "附件", "海报", "封面"))
-            return _gproto.send_via_proto(
-                wid, message, session_id=session_id,
-                fetch_cookies=lambda w: _gmanager.fetch_cookies(w),
-                proxy=_group_proxy(wid), enabled=True,
-                wait_reply=True, timeout_s=180.0, priority=1,
-                expect_attachments=expect_atts)
-
-        def _group_dispatch_task(wid, message, contract, idem):
-            if isinstance(contract, dict):
-                lines = []
-                if contract.get("expected_output"):
-                    lines.append("期望产出：" + contract["expected_output"])
-                if contract.get("acceptance"):
-                    lines.append("验收标准：" + contract["acceptance"])
-                if lines:
-                    message += chr(10)*2 + "【任务契约】" + chr(10) + chr(10).join(lines)
-            body = {"worker": str(wid), "message": message,
-                    "idempotency_key": idem}
-            internal = g.get("_internal_send")
-            if not callable(internal):
-                return {"ok": False, "detail": "派单通道不可用"}
-            _status, data = internal(body)
-            return {"ok": bool(data.get("ok")),
-                    "task_id": data.get("task_id"),
-                    "detail": data.get("detail")
-                    or data.get("error") or ""}
-
-        def _group_fetch_member_file(wid, rel_path,
-                                     expected_size=None):
-            if _gproto is None or _gmanager is None:
-                return None
-            return _gproto.download_member_file(
-                wid, rel_path,
-                fetch_cookies=lambda w: _gmanager.fetch_cookies(w),
-                proxy=_group_proxy(wid), enabled=True,
-                timeout=300, expected_size=expected_size)
-
-        def _group_direct_write(target_wid, name, data):
-            # 群附件给成员用: 直写成员工作区, 不再复制进 服务器
-            # 交付目录 (只留群聊文件本身落 服务器, 2026-12-18)。
-            if _gproto is None or _gmanager is None:
-                return {"ok": False, "detail": "协议不可用，未直传"}
-            if not data or len(data) > 100 * 1024 * 1024:
-                return {"ok": False, "detail": "文件为空或超过直传上限"}
-            import uuid as _uuid
-            from datetime import datetime as _dt
-            safe = _safe_member_filename(name)
-            stamp = _dt.now().strftime("%Y%m%d%H%M%S")
-            dest_rel = (f"workspace/user/files/inbox-"
-                        f"{stamp}-{_uuid.uuid4().hex[:6]}-{safe}")
-            out = _gproto.write_member_file(
-                target_wid, dest_rel, data,
-                fetch_cookies=lambda w: _gmanager.fetch_cookies(w),
-                proxy=_group_proxy(target_wid), enabled=True)
-            if not out.get("ok"):
-                return out
-            import hashlib as _hl
-            digest = _hl.sha256(data).hexdigest()
-            if out.get("size") != len(data) or (
-                    out.get("sha256") and out["sha256"] != digest):
-                return {"ok": False,
-                        "detail": "直传后大小/哈希校验不一致"}
-            return {"ok": True, "file": {
-                "name": str(name or safe),
-                "stored_name": dest_rel.rsplit("/", 1)[-1],
-                "rel_path": dest_rel, "size": len(data),
-                "sha256": digest, "direct": True}}
-
-        _ctx["direct_write_fn"] = _group_direct_write
-        _ctx["group_file_access_fn"] = g.get(
-            "_issue_group_file_access")
-        _ctx["revoke_group_file_tokens_fn"] = g.get(
-            "_revoke_group_file_tokens")
-        _ctx["create_session_fn"] = _group_create_session
-        _ctx["archive_session_fn"] = _group_archive_session
-        _ctx["group_send_fn"] = _group_send
-        _ctx["fetch_member_file_fn"] = _group_fetch_member_file
-        _ctx["dispatch_task_fn"] = _group_dispatch_task
-        if _gmanager is not None:
-            try:
-                from private_chat import (history_factory,
-                                          sessions_factory)
-                _ctx["history_fn"] = history_factory(
-                    fetch_cookies=lambda wid: _gmanager.fetch_cookies(wid),
-                    get_workers=get_all_members,
-                    enabled_flag=(lambda worker_id=None: True))
-                # 群专用旁聊建前先认领已有「群聊：群名」,
-                # 只复用、不重复建、不建项目旁聊。
-                _ctx["list_sessions_fn"] = sessions_factory(
-                    fetch_cookies=lambda wid: _gmanager.fetch_cookies(wid),
-                    get_workers=get_all_members,
-                    enabled_flag=(lambda worker_id=None: True))
-            except Exception:  # noqa: BLE001
-                pass
-        g["_GROUP_CHAT"] = register_group_chat_admin(app, _ctx)
-        g.setdefault("_OPTION_MIRROR", {})["fn"] = (
-            g["_GROUP_CHAT"].get(
-                "mirror_private_option_choice"))
+        _ctx["get_workers"] = get_all_members
+        _amanager = g.get("MANAGER")
+        if _amanager is not None:
+            _ctx["fetch_cookies"] = (
+                lambda wid: _amanager.fetch_cookies(wid))
+        _ctx["leader_proxy"] = g.get("leader_proxy")
+        register_approval_admin(app, _ctx)
     except Exception as e:  # noqa: BLE001
-        log.warning("group chat admin unavailable: %s", e)
-
+        log.warning("approval cards admin unavailable: %s", e)
     # ---------- Meta 原生定时 ----------
     # 站内定时已删: 只保留原生定时读取/操作所需的挂载与 ctx,
     # 不再注入 dispatch (站内到点发送无从触发)。

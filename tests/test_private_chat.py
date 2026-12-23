@@ -678,7 +678,7 @@ class ApiTest(PrivateChatTestBase):
         self.direct_writes = []
 
         def direct_write(wid, name, data):
-            # 只留群聊文件落 服务器: 私聊上传直写成员工作区 (假通道)
+            # 私聊上传直写成员工作区 (假通道)
             self.direct_writes.append((wid, name, data))
             rel = f"workspace/user/files/inbox-test-{name}"
             return {"ok": True, "file": {
@@ -1059,8 +1059,7 @@ class TranscribeApiTest(ApiTest):
         self.assertIn("/admin/api/chats/transcribe", js)
         self.assertIn("interimResults = true", js)
         self.assertIn("麦克风权限被拒", js)
-        self.assertIn("function startGroupRecorder()", js)
-        self.assertNotIn("grpVoiceToggle", js)
+        self.assertNotIn("startGroupRecorder", js)
         self.assertNotIn("holdBtn", js)
         # 点头像快速换私聊对象
         self.assertIn("data-switch", js)
@@ -1870,7 +1869,7 @@ class NewMsgPillScrollAnchorTests(unittest.TestCase):
         self.assertNotIn("anchorKey", js)
         # 离底快速回底 (23:36): 无新消息上翻也显示浅紫条数胶囊
         self.assertIn("background:#e6d7f8", css)
-        self.assertIn("below+' 条消息 ↓'", js)
+        self.assertIn("'下方 '+below+' 条 ↓'", js)
         self.assertNotIn("!(NEW_MSG_COUNT>0", js)
         # 贴底不计数、离底才累计 (owner 2026-12-17 计数 16)
         self.assertIn("function noteNewMessages(n)", js)
@@ -1882,6 +1881,99 @@ class NewMsgPillScrollAnchorTests(unittest.TestCase):
         self.assertIn("movedUp && chatDistBottom(box) > 160", js)
         self.assertNotIn("NEW_MSG_COUNT += freshMsgs.length", js)
         self.assertNotIn("NEW_MSG_COUNT += 1", js)
+
+    def test_stick_only_from_user_intent(self):
+        """上滑回底复发 (2026-12-23): 重渲染媒体塌陷让距底
+        假性变小, updateNewPill/noteNewMessages 误开贴底,
+        媒体撑高后拽回底。贴底只许用户意图改。"""
+        import chats_page
+        js = chats_page.CHATS_JS
+
+        def body(name):
+            i = js.index("function " + name + "(")
+            j = js.index("{", i)
+            depth = 0
+            for k in range(j, len(js)):
+                if js[k] == "{":
+                    depth += 1
+                elif js[k] == "}":
+                    depth -= 1
+                    if not depth:
+                        return js[i:k + 1]
+            raise AssertionError(name)
+
+        for name in ("updateNewPill", "noteNewMessages"):
+            self.assertNotIn("CHAT_STICK = true", body(name), name)
+            self.assertNotIn("CHAT_STICK=true", body(name), name)
+        # 到底判定只认距底, 不认塌陷时误报的末行 rect
+        self.assertNotIn("getBoundingClientRect",
+                         body("chatAtBottom"))
+        # 点胶囊后的延迟贴底不带 force, 上滑后不拽回
+        self.assertNotIn("chatStickBottom(true)",
+                         body("chatGoBottom"))
+        # 翻页只靠锚点恢复, 不二次按高度差改 scrollTop
+        self.assertNotIn("pT + (box.scrollHeight", js)
+        # 异步媒体撑高恢复锚点前查用户是否已继续上滑
+        self.assertIn("CHAT_USER_SCROLL_AT <= renderAt", js)
+        self.assertIn("CHAT_USER_SCROLL_AT = Date.now()", js)
+
+    def test_attachment_placeholder_fixed_height(self):
+        """附件慢加载推页面 (2026-12-23): 图片/视频/文件卡/
+        语音占位与加载完成同高, 后到信息不改变高度。"""
+        import chats_page
+        css = chats_page.CHATS_CSS
+        self.assertIn('.im-filewrap[data-kind="image"]', css)
+        self.assertIn('.im-filewrap[data-kind="video"]{height:280px}',
+                      css)
+        self.assertIn('.im-filewrap[data-kind="audio"]{height:56px}',
+                      css)
+        self.assertIn(':not([data-kind="audio"]){height:64px}', css)
+        self.assertIn('.im-filewrap .im-filemedia{height:100%', css)
+        self.assertIn('.im-filemedia img,.im-filemedia video{'
+                      'width:100%;height:100%', css)
+        self.assertIn('object-fit:contain', css)
+        # 灯箱按钮悬浮不占流内高度; 浏览器锚定关, 防双重补偿
+        self.assertIn('.im-filemedia>button[data-lightbox]{'
+                      'position:absolute', css)
+        self.assertIn('.im-msgs{overflow-anchor:none}', css)
+
+    def test_page_version_self_update_and_pill_counting(self):
+        """部署后旧页面不更新 (2026-12-23 真机视频): 详情
+        接口回带 page_version, 旧页面轮询发现新版自动
+        刷新/提示, 锚点恢复; 胶囊只计真新消息。"""
+        import chats_page
+        js = chats_page.CHATS_JS
+        # python/JS 版本同值, 接口回带
+        self.assertIn(
+            "const MH_PAGE_VERSION = '%s';" % chats_page.PAGE_VERSION,
+            js)
+        with open(os.path.join(
+                os.path.dirname(pc.__file__), "private_chat.py"),
+                encoding="utf-8") as f:
+            src = f.read()
+        self.assertIn('"page_version": _pv', src)
+        self.assertIn("checkPageVersion(d)", js)
+        self.assertIn("mhSaveAnchorAndReload", js)
+        self.assertIn("restorePendingAnchor", js)
+        self.assertIn("musehub-restore-anchor", js)
+        # 上滑看历史不强刷: 只弹提示条
+        self.assertIn("im-updatebar", js)
+        self.assertIn("if(CHAT_STICK && !typing && !SENDING)", js)
+        # 胶囊: 老板自己的消息不计, delta 与轮询不双计,
+        # 翻历史 loadOlder 不计新消息
+        self.assertIn("m.kind !== 'owner' && !prevIds.has", js)
+        self.assertIn("countedDeltaText(m)", js)
+        self.assertIn("COUNTED_DELTA.set(finalText", js)
+        i = js.index("async function loadOlder()")
+        j = js.index("function renderHead()", i)
+        self.assertNotIn("noteNewMessages", js[i:j])
+        # heic 等也是图片定高; 重渲染搬回已加载媒体节点,
+        # enrich 跳过已 enrich 的附件, 不反复占位弹出
+        self.assertIn("'heic','heif'", js)
+        self.assertIn("savedWraps", js)
+        self.assertIn("w.replaceWith(q.shift())", js)
+        self.assertIn(
+            ".filter(w => !w.querySelector('.im-filemedia'))", js)
 
 
 class OptionWidgetTests(unittest.TestCase):
@@ -2060,7 +2152,7 @@ class DesktopChatEntryTests(unittest.TestCase):
 
 class VoiceBarTest(unittest.TestCase):
     """语音条可点播（2026-12-18 点不了）: audio 不嵌 button,
-    播放/暂停图标+进度拖动+时长, 失败明示; 群聊同口径。"""
+    播放/暂停图标+进度拖动+时长, 失败明示。"""
 
     def test_private_voicebar(self):
         import chats_page
@@ -2079,20 +2171,11 @@ class VoiceBarTest(unittest.TestCase):
         self.assertIn('.im-voicebar .voice-prog', css)
         self.assertIn("voice-\\d+s", js)  # voice-*.webm 认音频
 
-    def test_group_voicebar(self):
-        import chats_page
-        js = chats_page.CHATS_JS
-        self.assertIn('data-gvoice-play', js)
-        self.assertIn('gSyncVoiceBar', js)
-        self.assertIn('voice-prog', js)
-        self.assertIn('语音播放失败', js)
-
-
 @unittest.skipUnless(HAS_FASTAPI, "fastapi unavailable")
 class MediaDownloadTest(PrivateChatTestBase):
     """语音/图片/视频下载 (老板 2026-12-18 无法下载): download=1
     attachment+中文文件名, 预览 inline, 无鉴权 401; 前端媒体/
-    灯箱/长按菜单都有下载入口, 群聊同口径。合成文件用后删。"""
+    灯箱/长按菜单都有下载入口。合成文件用后删。"""
 
     def test_download_disposition_and_auth(self):
         app = FastAPI()
@@ -2137,18 +2220,13 @@ class MediaDownloadTest(PrivateChatTestBase):
         self.assertIn("data-lb-download", js)
         self.assertIn('data-act="download"', js)
         self.assertIn("window.mhDownload", js)
-        gjs = chats_page.CHATS_JS
-        self.assertIn("data-gdownload", gjs)
-        self.assertIn("grpLbDl", gjs)
-        self.assertIn('data-gm="download"', gjs)
-        self.assertIn("window.mhDownload", gjs)
         shell = admin_shell._COMMON_JS
         self.assertIn("window.mhDownload", shell)
         self.assertIn("mh-lb-dl", shell)
 
 
-class ChatPrefRemoveAndGroupPendingTest(PrivateChatTestBase):
-    """remove_chat_pref 清群残留; 群上传 pending 过期清理。"""
+class ChatPrefRemoveTest(PrivateChatTestBase):
+    """remove_chat_pref 清会话偏好残留 (含旧群 key)。"""
 
     def test_remove_chat_pref_group_aliases(self):
         prefs_file = os.path.join(self.tmp.name, "prefs.json")
@@ -2168,45 +2246,6 @@ class ChatPrefRemoveAndGroupPendingTest(PrivateChatTestBase):
         self.assertEqual(prefs["order"], [])
         with self.assertRaises(ValueError):
             pc.remove_chat_pref("g:../x", ctx=ctx)
-
-    def test_group_upload_pending_expiry_and_traversal(self):
-        dest = os.path.join(self.tmp.name, "deliveries")
-        pending = os.path.join(self.tmp.name, "pending.json")
-        group_dir = os.path.join(dest, "群聊", "测试群")
-        os.makedirs(group_dir)
-        stored = "group-20261221000000-abc123-a.png"
-        path = os.path.join(group_dir, stored)
-        with open(path, "wb") as fh:
-            fh.write(b"img")
-        row = pc._record_chat_upload_pending(
-            {"stored_name": stored,
-             "nas_rel_path": f"群聊/测试群/{stored}"},
-            "leader", deliveries_dir=dest, pending_file=pending,
-            group_id="g1")
-        self.assertEqual(row["kind"], "group")
-        self.assertEqual(row["group_id"], "g1")
-        # 未过期不删
-        self.assertEqual(pc.cleanup_expired_chat_uploads(
-            dest, pending), 0)
-        self.assertTrue(os.path.isfile(path))
-        # 过期删群文件 + 销账
-        self.assertEqual(pc.cleanup_expired_chat_uploads(
-            dest, pending, now=time.time() + 25 * 3600), 1)
-        self.assertFalse(os.path.exists(path))
-        self.assertEqual(pc._load_chat_upload_pending(pending), [])
-        # 穿越登记不删群聊目录外文件
-        outside = os.path.join(self.tmp.name, "outside.png")
-        with open(outside, "wb") as fh:
-            fh.write(b"x")
-        pc._record_chat_upload_pending(
-            {"stored_name": "group-evil.png",
-             "rel_path": "群聊/../../outside.png"},
-            "leader", deliveries_dir=dest, pending_file=pending,
-            group_id="g1")
-        self.assertEqual(pc.cleanup_expired_chat_uploads(
-            dest, pending, now=time.time() + 25 * 3600), 0)
-        self.assertTrue(os.path.isfile(outside))
-
 
 class ChatEventHubReconnectTest(unittest.TestCase):
     """订阅通道: ready 语义/退避/正常到期/脱敏/建连限流。"""

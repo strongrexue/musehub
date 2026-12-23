@@ -51,7 +51,7 @@ COPY admin.py admin_shell.py favicon_data.py pwa.py login_session.py mh_proxy.py
      quota_service.py works_wall.py \
      memory_hub.py \
      private_chat.py vnc_login.py \
-     five_files.py soul_modal.py ability_modal.py fleet_control.py fleet_extras.py global_proxy.py members_page.py chats_page.py group_chat.py \
+     five_files.py soul_modal.py ability_modal.py fleet_control.py fleet_extras.py global_proxy.py members_page.py chats_page.py approval_cards.py \
      scheduled_hub.py asr_service.py tts_service.py custom_avatar.py storage_guard.py push_service.py \
      auto_forward.py \
      requirements-proto.txt requirements-asr.txt start.sh /work/

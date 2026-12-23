@@ -7,9 +7,14 @@
 发送走 /admin/api/chats/{wid}/send（幂等键防重复，协议关时后端
 拒绝指定旁聊，前端同样不给旁聊入口）。历史气泡来自任务注册表/
 回单/私聊日志的真实记录，协议关时旁聊与实时回复明示不可见，
-不伪造在线聊天记录。群聊为本页原生功能 (2026-12-18):
-合并列表点群在第二栏打开群对话, 数据走 /admin/api/groups。
+不伪造在线聊天记录。
 """
+
+# 页面版本: 详情接口回带, 开着的旧页面靠轮询发现新版
+# 自动更新/提示刷新, 不再靠人记着手动刷新 (2026-12-23
+# 真机视频: 部署后旧页面还在跑, 上滑照跳)。改前端
+# 行为时递增, JS 侧 MH_PAGE_VERSION 必须同值。
+PAGE_VERSION = "20261223b"
 
 CHATS_CSS = """
 body:has(.im) .wrap{padding-bottom:16px}
@@ -905,8 +910,7 @@ CHATS_CSS += """
 """
 
 CHATS_CSS += """
-/* 私聊页原生群聊 (2026-12-18): 搜索框右加号新建群,
-   合并列表点群在第二栏打开群对话 */
+/* 列表头搜索行 + 技师/设置入口按钮 */
 .im-searchrow{display:flex;gap:8px;align-items:center}
 .im-searchrow input{flex:1;min-width:0;height:36px;min-height:36px;
 border-radius:999px;padding:0 14px;font-size:14px}
@@ -921,27 +925,19 @@ background:color-mix(in srgb,var(--card) 72%,transparent);
 backdrop-filter:blur(20px) saturate(1.8);
 box-shadow:inset 0 1px 0 rgba(255,255,255,.6),0 8px 24px rgba(0,0,0,.12);
 color:var(--text);outline:none}
-.im-newgroup,.im-entrybtn{border:1px solid color-mix(in srgb,#fff 55%,var(--border));
+.im-entrybtn{border:1px solid color-mix(in srgb,#fff 55%,var(--border));
 background:color-mix(in srgb,var(--card) 72%,transparent);
 -webkit-backdrop-filter:blur(20px) saturate(1.8);
 backdrop-filter:blur(20px) saturate(1.8);
 box-shadow:inset 0 1px 0 rgba(255,255,255,.6),0 8px 24px rgba(0,0,0,.12)}
-.im-newgroup,.im-entrybtn{flex:0 0 auto;width:36px;height:36px;
+.im-entrybtn{flex:0 0 auto;width:36px;height:36px;
 min-height:36px;border-radius:50%;border:1px solid var(--border);
 background:var(--card);color:var(--text);font-size:22px;
 line-height:1;cursor:pointer}
 .im-entrybtn{display:grid;place-items:center;padding:0}
 .im-entrybtn svg{width:20px;height:20px}
-.im-group{display:none;min-height:0;min-width:0;height:100%;grid-area:1/2/2/3}
 .im-list{grid-area:1/1/2/2}
 .im-chat{grid-area:1/2/2/3}
-@media(min-width:761px){
-.im.show-group .im-list{display:block}
-.im.show-group .im-chat{display:none!important}
-}
-
-.im.show-group .im-chat{display:none!important}
-.im.show-group .im-group{display:block}
 
 """
 
@@ -954,24 +950,23 @@ grid-template-columns:repeat(auto-fill,minmax(40px,1fr));
 background:var(--card);border:1px solid var(--border);border-radius:18px;
 box-shadow:0 18px 50px rgba(0,0,0,.24);padding:8px;
 max-height:min(216px,36dvh);overflow-y:auto;overscroll-behavior:contain}
-/* 悬浮胶囊输入框 (owner 2026-12-18): 私聊/群聊统一。桌面端输入框浮在
+/* 悬浮胶囊输入框 (owner 2026-12-18): 桌面端输入框浮在
    消息区上方、居中限宽 980px、带阴影; 单行全圆角胶囊, 多行大圆角卡片。 */
 @media (min-width:761px){
 .im-composer{padding:10px 22px 18px}
-.grp-composer{padding:10px 22px 18px;background:transparent;border:0}
-.im-card,.grp-card{max-width:980px;margin:0 auto;
+.im-card{max-width:980px;margin:0 auto;
 box-shadow:0 10px 30px rgba(0,0,0,.14),0 2px 8px rgba(0,0,0,.06)}
-.im-card:focus-within,.grp-card:focus-within{
+.im-card:focus-within{
 box-shadow:0 10px 30px rgba(0,0,0,.16),0 2px 8px rgba(0,0,0,.08)}
-.im-card:not(.multiline),.grp-card:not(.multiline){border-radius:999px}
-.im-card.multiline,.grp-card.multiline{border-radius:26px}}
+.im-card:not(.multiline){border-radius:999px}
+.im-card.multiline{border-radius:26px}}
 /* 对话内容通屏 + 输入胶囊去外框 (owner 2026-12-18): 桌面消息行占满,
    胶囊只留圆角背景壳, 无边框/阴影/焦点圈。 */
 @media (min-width:761px){
-.im-row,.grp-row{max-width:100%}
-.im-card,.grp-card{border:0!important;box-shadow:none!important}
-.im-card:focus-within,.grp-card:focus-within{border:0!important;box-shadow:none!important}
-.im-composer,.grp-composer{background:transparent!important;border:0!important}
+.im-row{max-width:100%}
+.im-card{border:0!important;box-shadow:none!important}
+.im-card:focus-within{border:0!important;box-shadow:none!important}
+.im-composer{background:transparent!important;border:0!important}
 }
 /* 对话区连外框也去掉 (owner 2026-12-18): 右侧聊天面板三端通屏 */
 @media (min-width:761px){
@@ -1029,10 +1024,9 @@ html[data-theme="dark"]:root{
   --lg-glow: rgba(140,150,255,.16);
 }
 .im-panel,.im-list-head,.im-head,.im-quota-capsule,.im-panelbtn,.im-more,.im-back,
-.im-card,.im-sessbtn,.im-searchrow input,.im-newgroup,.im-entrybtn,
-.grp-head,.grp-iconbtn,.grp-card,.grp-side-head,.grp-sheet,
-.im-listmenu,.im-ctxmenu,.im-embed-sheet,.grp-menu,.grp-atpanel,.im-emoji-panel,
-.im-forward-preview,.im-filecard,.grp-file,.grp-side-close{
+.im-card,.im-sessbtn,.im-searchrow input,.im-entrybtn,
+.im-listmenu,.im-ctxmenu,.im-embed-sheet,.im-emoji-panel,
+.im-forward-preview,.im-filecard{
   background:var(--lg-fill)!important;
   -webkit-backdrop-filter:blur(28px) saturate(2) brightness(1.06)!important;
   backdrop-filter:blur(28px) saturate(2) brightness(1.06)!important;
@@ -1051,15 +1045,14 @@ html[data-theme="dark"]:root{
   border-radius:16px!important}
 /* 对话区消息气泡: 液态玻璃 (提高特异性压过旧实心规则) */
 .im-row.worker .im-bubble,.im-row.owner .im-bubble,
-.grp-row .grp-bubble,.im-bubble,.grp-bubble{
+.im-bubble{
   background:var(--lg-fill-soft)!important;
   -webkit-backdrop-filter:blur(20px) saturate(1.8);backdrop-filter:blur(20px) saturate(1.8);
   border:1px solid var(--lg-stroke)!important;
   box-shadow:inset 0 1px 0 var(--lg-inner),0 6px 18px var(--lg-shadow)!important}
-.im-row.owner .im-bubble,.grp-row.owner .grp-bubble{
+.im-row.owner .im-bubble{
   background:color-mix(in srgb,#a78bfa 30%,var(--lg-fill))!important}
-html[data-theme="dark"] .im-row.owner .im-bubble,
-html[data-theme="dark"] .grp-row.owner .grp-bubble{
+html[data-theme="dark"] .im-row.owner .im-bubble{
   background:color-mix(in srgb,#6d5ba8 40%,var(--lg-fill))!important}
 /* 页面背景: 柔和渐变 + 光斑 */
 body:has(.im){background:
@@ -1071,7 +1064,7 @@ html[data-theme="dark"] body:has(.im){background:
   radial-gradient(1000px 680px at 10% -10%,rgba(90,110,220,.20),transparent 60%),
   radial-gradient(900px 640px at 100% 0%,rgba(140,90,220,.14),transparent 55%),
   linear-gradient(160deg,#16161d 0%,#101016 60%,#0c0c11 100%)!important}
-.im-chat,.im-msgs,.grp-chat,.grp-msgs{background:transparent!important}
+.im-chat,.im-msgs{background:transparent!important}
 
 @media (min-width:761px){
  .im-panel:has(.im-list){background:var(--lg-fill)!important;
@@ -1079,19 +1072,13 @@ html[data-theme="dark"] body:has(.im){background:
    border-radius:22px!important}
 }
 /* 输入胶囊: 高特异性覆盖旧的去边框规则 */
-.im-composer .im-card,.grp-composer .grp-card{
+.im-composer .im-card{
   border:1px solid var(--lg-stroke)!important;
   box-shadow:inset 0 1px 0 var(--lg-inner),0 8px 26px var(--lg-shadow)!important;
   border-radius:999px!important;background:var(--lg-fill)!important}
-html[data-theme="dark"] .im-composer .im-card,
-html[data-theme="dark"] .grp-composer .grp-card{
+html[data-theme="dark"] .im-composer .im-card{
   border:1px solid var(--lg-stroke)!important;
   box-shadow:inset 0 1px 0 var(--lg-inner),0 8px 26px var(--lg-shadow)!important}
-/* 群聊输入区外层与私聊统一: 只留胶囊本体, 外层无底/框/影/模糊
-   (2026-12-20 真机群聊多一圈矩形外框底)。 */
-.grp-composer{background:transparent!important;border:0!important;
-  box-shadow:none!important;border-radius:0!important;
-  -webkit-backdrop-filter:none!important;backdrop-filter:none!important}
 """
 
 
@@ -1112,16 +1099,45 @@ left:var(--mh-vv-left,0px);width:var(--mh-vv-width,100%);margin:0;
 height:var(--mh-app-h,100%);max-height:var(--mh-app-h,100%);
 box-sizing:border-box;background:inherit}
 .im{height:100%!important;min-height:0!important}
-.im-list,.im-chat,.im-group,.grp,.grp-chat{min-height:0;height:100%}
-.im-composer,.grp-composer{bottom:0!important}
+.im-list,.im-chat{min-height:0;height:100%}
+.im-composer{bottom:0!important}
 /* 整页手动缩放可拖动 (2026-12-21): 原生缩放锁死防点输入框
    自动放大, 双指捏合由 pwa 脚本 transform 整页 (含列表+聊天),
    放大后单指拖动平移; 不放行原生捏合, 原生永不参与。 */
 body:has(.im) .wrap{transform:translate(var(--mh-pan-x,0px),
 var(--mh-pan-y,0px)) scale(var(--mh-zoom,1));transform-origin:0 0}
 html.mh-zoomed body:has(.im) .wrap{will-change:transform}
-html,body,.im,.im-msgs,.grp-msgs,.im-workers,.grp{
+html,body,.im,.im-msgs,.im-workers{
 touch-action:pan-x pan-y}
+/* 附件占位定高 (2026-12-23 上滑跳动根治): 图片/视频/文件卡/
+   语音占位与加载完成同高, 封面/元数据/时长/文件名后到
+   不许改变已渲染高度推页面; 媒体在定高盒内 contain 显示,
+   点开灯箱看原图。浏览器 scroll anchoring 关掉, 锚点只由
+   renderMessages 一处维护, 防双重补偿跳位。 */
+.im-msgs{overflow-anchor:none}
+.im-updatebar{position:fixed;top:14px;left:50%;transform:translateX(-50%);z-index:200;display:flex;gap:10px;align-items:center;padding:8px 8px 8px 16px;border-radius:999px;background:rgba(28,28,36,.92);color:#fff;font-size:14px;box-shadow:0 10px 30px rgba(0,0,0,.28)}
+.im-updatebar button{min-height:40px;padding:0 18px;border:0;border-radius:999px;background:#a78bfa;color:#fff;font-size:14px;cursor:pointer}
+.im-filewrap{width:min(340px,100%);flex:0 0 auto}
+.im-filewrap[data-kind="image"],
+.im-filewrap[data-kind="video"]{height:280px}
+.im-filewrap[data-kind="audio"]{height:56px}
+.im-filewrap:not([data-kind="image"]):not([data-kind="video"]):not([data-kind="audio"]){height:64px}
+.im-filewrap .im-filecard{height:100%;margin-top:0;
+box-sizing:border-box;overflow:hidden}
+.im-filewrap .im-filemedia{height:100%;margin-top:0;
+box-sizing:border-box;overflow:hidden}
+.im-filemedia img,.im-filemedia video{width:100%;height:100%;
+max-height:none;min-height:0;object-fit:contain;display:block}
+.im-filemedia video{aspect-ratio:auto}
+.im-filemedia>button[data-lightbox]{position:absolute;right:8px;
+bottom:8px;z-index:3;min-height:36px;padding:0 12px;border:0;
+border-radius:999px;background:rgba(20,20,24,.55);color:#fff;
+font-size:13px;cursor:pointer}
+.im-filemedia .im-voicebar{width:100%;height:100%;min-height:0;
+box-sizing:border-box}
+.im-filemain{min-width:0;overflow:hidden}
+.im-filename,.im-filesize{white-space:nowrap;overflow:hidden;
+text-overflow:ellipsis}
 .im-worker-wrap .im-worker,.im-drawer-body{
 touch-action:pan-y}
 """
@@ -1133,8 +1149,6 @@ CHATS_BODY = """
 <div class="im-list-head">
 <div class="im-searchrow"><input type="search" id="imSearch"
 placeholder="搜索" autocomplete="off">
-<button type="button" id="newGroupBtn" class="im-newgroup"
-aria-label="新建群聊" title="新建群聊">+</button>
 <button type="button" id="membersBtn" class="im-entrybtn"
 aria-label="技师" title="技师"><svg viewBox="0 0 24 24"
 fill="none" stroke="currentColor" stroke-width="1.8"
@@ -1183,6 +1197,7 @@ style="position:absolute;top:52px;right:14px;bottom:auto">
 <div class="im-empty">还没有打开对话。<br>
 历史气泡来自对话记录。</div></div>
 <button type="button" id="newMsgPill" class="im-newpill" hidden>有新消息 ↓</button>
+<div data-approval-bar="private"></div>
 <div class="im-composer">
 <div class="im-card" id="composerCard">
 <div class="im-attach" id="attachRow"></div>
@@ -1277,487 +1292,6 @@ data-dtab="memory">记忆</button>
 </div>
 </div>
 </section>
-<section class="im-group" id="imGroup">
-<style>
-.grp{display:grid;grid-template-columns:minmax(0,1fr) 300px;
-gap:12px;height:100%;min-height:0}
-.grp-new{width:100%;margin-top:10px;padding:11px;border:0;
-border-radius:12px;background:var(--text);color:var(--card);
-font-weight:700;cursor:pointer;min-height:44px}
-.grp-sub{color:var(--muted);font-size:12px;margin-top:3px;
-white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.grp-chat{position:relative;display:flex;flex-direction:column;
-height:100%;min-height:0;min-width:0;width:100%;box-sizing:border-box}
-.grp-head{display:flex;align-items:center;gap:8px;padding:10px 12px;
-border-bottom:1px solid var(--border)}
-.grp-back{display:none}
-.grp-title{flex:1;min-width:0}
-.grp-title .n{font-weight:800;font-size:16px;white-space:nowrap;
-overflow:hidden;text-overflow:ellipsis}
-.grp-title .s{color:var(--muted);font-size:12px}
-.grp-dot{display:inline-block;width:9px;height:9px;border-radius:50%;
-background:#34c759;margin-left:5px;vertical-align:middle}
-.grp-iconbtn{width:40px;height:40px;min-width:40px;border-radius:50%;
-border:1px solid var(--border);background:var(--card);
-color:var(--text);cursor:pointer;font-size:17px}
-/* 指挥官开关 (2026-12-20): 开=不 @ 自动派活, 关=只沉淀 */
-#grpCmdBtn.cmd-off,#grpReviewBtn.cmd-off{opacity:.38;filter:grayscale(1)}
-.grp-msgs{flex:1;overflow:auto;padding:14px 12px 20px;
-background:var(--bg);overflow-anchor:none}
-/* 快速回底胶囊 (老板 2026-12-18): 与私聊 .im-newpill 同款,
-   离底显示 N 条消息/新消息, 点击快速回底。bottom 由 JS 按
-   输入区实际高度定位, PC/手机同口径。 */
-.grp-newpill[hidden]{display:none!important}
-.grp-newpill{position:absolute;left:50%;transform:translateX(-50%);
-bottom:132px;z-index:95;pointer-events:auto;cursor:pointer;
-touch-action:manipulation;min-height:40px;border:0;
-border-radius:999px;padding:8px 16px;background:#e6d7f8;
-color:#111112;font-size:13px;font-weight:600;
-box-shadow:0 4px 16px rgba(90,60,160,.18)}
-html[data-theme="dark"] .grp-newpill{background:#3a3260;color:#efeaff}
-.grp-row{display:flex;gap:8px;margin:14px 0;align-items:flex-start}
-.grp-row.owner{flex-direction:row-reverse}
-.grp-bava{width:36px;height:36px;flex:0 0 auto;border-radius:50%;
-display:grid;place-items:center;background:#e9eaeb;color:#555;
-font-size:12px;font-weight:750;overflow:hidden}
-.grp-bava img{width:100%;height:100%;object-fit:contain}
-.grp-bava.owner{background:#dbc6f1;color:#5b4a8a}
-.grp-bmain{max-width:min(72%,620px);min-width:0}
-.grp-row.owner .grp-bmain{text-align:right}
-.grp-bhead{font-size:11px;color:var(--muted);margin:0 3px 4px}
-.grp-bubble{display:inline-block;text-align:left;padding:9px 12px;
-border-radius:16px;background:#e9eaeb;color:#111112;
-white-space:pre-wrap;word-break:break-word;line-height:1.45;
-font-size:15px}
-.grp-row.owner .grp-bubble{background:#dbc6f1}
-.grp-bubble.has-options{width:min(520px,100%);box-sizing:border-box}
-.grp-options{display:flex;flex-direction:column;gap:7px;margin-top:9px}
-.grp-optbtn{display:block;width:100%;box-sizing:border-box;
-min-height:44px;padding:9px 13px;border-radius:13px;
-border:1.5px dashed color-mix(in srgb,currentColor 42%,transparent);
-background:transparent;color:inherit;font:inherit;font-size:14.5px;
-line-height:1.4;text-align:left;cursor:pointer;white-space:pre-wrap;
-word-break:break-word}
-.grp-optbtn:active{background:color-mix(in srgb,currentColor 9%,transparent)}
-.grp-optbtn:disabled{opacity:.55;cursor:default}
-.grp-optbtn.picked{border-style:solid;
-background:color-mix(in srgb,currentColor 10%,transparent)}
-.grp-quote{font-size:12px;color:var(--muted);border-left:3px solid
-#b7a6e8;padding:2px 8px;margin-bottom:6px;text-align:left}
-.grp-file{display:block;margin-top:7px;padding:9px 11px;
-border-radius:12px;background:var(--card);color:var(--text);
-text-decoration:none;border:1px solid var(--border);
-text-align:left;font-size:13px}
-.grp-media{margin:0 0 6px;text-align:left;position:relative;
-width:fit-content;max-width:100%}
-.grp-row.owner .grp-media{margin-left:auto}
-.grp-mediadl{position:absolute;top:8px;right:8px;z-index:3;width:40px;
-height:40px;min-height:40px;border-radius:50%;border:0;padding:0;
-background:rgba(20,20,24,.55);color:#fff;font-size:18px;line-height:1;
-display:flex;align-items:center;justify-content:center;cursor:pointer}
-.grp-voicebar .voice-dl{flex:0 0 auto;width:36px;height:36px;
-border-radius:50%;border:0;padding:0;background:transparent;
-color:inherit;font-size:16px;cursor:pointer}
-.grp-lb-dl{position:absolute;top:14px;left:14px;z-index:2;width:48px;
-height:48px;min-height:48px;border-radius:50%;border:0;padding:0;
-background:rgba(255,255,255,.14);color:#fff;font-size:20px}
-.grp-row.owner .grp-media{text-align:right}
-.grp-media img{display:block;max-width:min(320px,100%);
-max-height:420px;width:auto;height:auto;min-height:160px;
-border-radius:14px;cursor:zoom-in;background:var(--card);
-object-fit:contain}
-.grp-row.owner .grp-media img{margin-left:auto}
-.grp-media video{display:block;width:min(320px,100%);
-aspect-ratio:16/9;max-height:420px;border-radius:14px;
-background:#000;object-fit:contain}
-.grp-voicebar{display:flex;align-items:center;gap:9px;
-width:min(300px,74vw);min-height:48px;box-sizing:border-box;
-border-radius:16px;background:color-mix(in srgb,currentColor 7%,transparent);
-cursor:pointer;padding:6px 10px;text-align:left;
-touch-action:manipulation;-webkit-tap-highlight-color:transparent}
-.grp-row.owner .grp-voicebar{margin-left:auto}
-.grp-voicebar .play{width:36px;height:36px;border-radius:50%;flex:0 0 auto;
-border:0;display:flex;align-items:center;justify-content:center;
-background:color-mix(in srgb,currentColor 12%,transparent);color:inherit;
-font-size:14px;cursor:pointer;padding:0}
-.grp-voicebar .voice-main{flex:1;min-width:0;display:flex;
-flex-direction:column;gap:1px}
-.grp-voicebar .wave{letter-spacing:2px;opacity:.55;white-space:nowrap;
-overflow:hidden;font-size:12px;line-height:1}
-.grp-voicebar .voice-prog{width:100%;height:20px;margin:0;cursor:pointer;
-accent-color:#7c5cd6}
-.grp-voicebar .voice-time{font-size:12px;opacity:.7;white-space:nowrap;
-font-variant-numeric:tabular-nums}
-.grp-voicebar audio{display:none!important}
-.grp-voicebar.playing .wave{opacity:.95}
-.grp-att-err{font-size:12px;color:var(--muted);margin-top:3px;
-text-align:left}
-.grp-resend{display:inline-block;margin-left:8px;padding:3px 12px;
-border:1px solid var(--border);border-radius:999px;
-background:var(--card);color:var(--text);cursor:pointer;
-font-size:12px;min-height:28px}
-.grp-lightbox{position:fixed;inset:0;z-index:200;display:none;
-background:rgba(0,0,0,.92);align-items:center;
-justify-content:center;padding:16px;box-sizing:border-box}
-.grp-lightbox.show{display:flex}
-.grp-lightbox img{max-width:100%;max-height:100%;
-border-radius:10px;object-fit:contain}
-.grp-lightbox video{max-width:100%;max-height:100%;
-border-radius:10px;background:#000}
-.grp-lb-open{position:absolute;top:8px;left:8px;z-index:3;
-width:40px;height:40px;min-height:40px;border-radius:50%;
-border:0;padding:0;background:rgba(20,20,24,.55);color:#fff;
-font-size:17px;display:flex;align-items:center;
-justify-content:center;cursor:pointer}
-.grp-sys{text-align:center;color:var(--muted);font-size:12px;
-margin:14px auto;max-width:92%;width:fit-content;
-padding:7px 12px;border-radius:14px;line-height:1.5;
-background:color-mix(in srgb,var(--card) 72%,transparent);
-border:1px solid color-mix(in srgb,var(--border) 70%,transparent)}
-.grp-read{font-size:11px;color:var(--muted);margin-top:3px}
-.grp-read.read{color:#7c6cf0}
-.grp-composer{padding:9px 10px calc(9px + env(safe-area-inset-bottom));
-border-top:1px solid var(--border);background:var(--card)}
-.grp-plus{width:40px;height:44px;min-width:40px;border:0;
-background:transparent;color:var(--text);cursor:pointer;
-display:inline-flex;align-items:center;justify-content:center;
-border-radius:50%;padding:0}
-.grp-plus svg{width:23px;height:23px}
-.grp-plus:hover{background:color-mix(in srgb,var(--bg) 70%,var(--card))}
-.grp-plus.rec{color:#d33}
-.grp-plusmenu{display:none;position:absolute;left:8px;
-bottom:calc(100% + 8px);z-index:121;min-width:190px;max-width:calc(100vw - 16px);
-padding:6px;border-radius:16px;background:var(--card);
-border:1px solid var(--border);box-shadow:0 18px 50px rgba(0,0,0,.24)}
-.grp-plusmenu.show{display:block}
-.grp-plusmenu button{display:block;width:100%;text-align:left;border:0;
-background:none;color:var(--text);padding:11px 12px;border-radius:10px;
-cursor:pointer;font-size:14.5px;min-height:44px}
-.grp-plusmenu button:hover{background:var(--bg)}
-.grp-atpanel{display:none;position:absolute;left:8px;right:8px;
-bottom:calc(100% + 8px);z-index:122;max-width:360px;
-max-height:min(264px,40dvh);overflow-y:auto;overscroll-behavior:contain;
-padding:6px;border-radius:16px;background:var(--card);
-border:1px solid var(--border);box-shadow:0 18px 50px rgba(0,0,0,.24)}
-.grp-atpanel.show{display:block}
-.grp-atpanel button{display:block;width:100%;text-align:left;border:0;
-background:none;color:var(--text);padding:10px 12px;border-radius:10px;
-cursor:pointer;font-size:14.5px;min-height:42px}
-.grp-atpanel button.active,.grp-atpanel button:hover{background:var(--bg)}
-.grp-atpanel button.picked{background:color-mix(in srgb,#2e9e5b 14%,var(--card))}
-.grp-atpanel button.picked::after{content:'✓';float:right;color:#2e9e5b;font-weight:800}
-.grp-inputrow{display:flex;gap:7px;align-items:flex-end}
-.grp-inputrow textarea{flex:1;min-width:0;box-sizing:border-box;
-min-height:44px;
-max-height:120px;resize:none;padding:11px 13px;border-radius:22px;
-border:1px solid var(--border);background:var(--bg);
-color:var(--text);font-size:15px;line-height:1.4}
-.grp-send{width:44px;height:44px;min-width:44px;border:0;
-border-radius:50%;background:#c9b8f5;color:#3d2b6b;font-size:18px;
-cursor:pointer}
-.grp-attach{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:7px}
-.grp-chip{font-size:12px;padding:5px 9px;border-radius:999px;
-background:var(--bg);border:1px solid var(--border)}
-.grp-chip button{border:0;background:none;color:inherit;cursor:pointer}
-.grp-side{padding:14px;overflow:auto;background:var(--card);
-color:var(--text);box-sizing:border-box}
-.grp-side h3{margin:4px 0 10px;font-size:15px}
-.grp-side-head{display:flex;align-items:center;gap:8px}
-.grp-side-head h3{flex:1;margin:0}
-.grp-side-close{display:none;align-items:center;gap:2px;
-border:1px solid var(--border);background:var(--bg);
-color:var(--text);border-radius:999px;padding:7px 13px;
-cursor:pointer;min-height:40px;font-size:14px}
-.grp-side-scrim{display:none}
-.grp-members{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));
-gap:8px;margin:8px 0 4px}
-.grp-member{display:flex;flex-direction:column;gap:3px;padding:9px 10px;
-border:1px solid var(--border);border-radius:12px;background:var(--bg);
-font-size:13px;min-width:0}
-.grp-member .nm{font-weight:650;white-space:nowrap;overflow:hidden;
-text-overflow:ellipsis}
-.grp-member .st{color:var(--muted);font-size:11px;overflow-wrap:anywhere}
-.grp-member .st.failed{color:#d33}
-.grp-retry{flex:0 0 auto;border:1px solid var(--border);
-background:var(--bg);color:var(--text);border-radius:999px;
-padding:6px 12px;cursor:pointer;min-height:36px;font-size:13px}
-.grp-concl{padding:10px;border:1px solid var(--border);
-border-radius:12px;margin-bottom:8px;font-size:13px;line-height:1.45}
-.grp-concl .tag{font-weight:800;margin-right:6px}
-.grp-concl.done .tag{color:#16a34a}
-.grp-concl.todo .tag{color:#d97706}
-.grp-concl button{border:1px solid var(--border);background:var(--bg);
-color:var(--text);border-radius:999px;padding:4px 9px;cursor:pointer;
-margin:7px 5px 0 0}
-.grp-modal{position:fixed;inset:0;z-index:90;display:none;
-background:rgba(0,0,0,.32)}
-.grp-modal.show{display:block}
-.grp-sheet{position:fixed;width:min(560px,calc(100vw - 16px));
-max-height:calc(100dvh - 16px);overflow:auto;overscroll-behavior:contain;
-background:var(--card);color:var(--text);border-radius:18px;
-border:1px solid var(--border);box-shadow:0 18px 50px rgba(0,0,0,.28);
-padding:0 16px 14px;box-sizing:border-box;
-animation:grp-pop .16s ease-out}
-@keyframes grp-pop{from{opacity:0;transform:scale(.96)}to{opacity:1}}
-.grp-sheet h3{position:sticky;top:0;z-index:2;margin:0 -16px 10px;
-padding:14px 16px 10px;background:var(--card);
-border-bottom:1px solid var(--border);font-size:16px}
-.grp-sheet input[type="text"],.grp-sheet textarea{width:100%;
-box-sizing:border-box;padding:11px 12px;border:1px solid var(--border);
-border-radius:12px;background:var(--bg);color:var(--text);
-font-size:15px;margin-bottom:10px}
-.grp-pick{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));
-gap:6px;margin:8px 0}
-.grp-pick label{display:flex;gap:7px;align-items:center;padding:7px 9px;
-border:1px solid var(--border);background:var(--bg);
-border-radius:11px;cursor:pointer;min-height:40px;box-sizing:border-box;
-font-size:13.5px;min-width:0}
-.grp-pick input{width:17px;height:17px;flex:0 0 auto;margin:0}
-.grp-pick label:hover{background:var(--bg)}
-.grp-pick label span{min-width:0;overflow-wrap:anywhere}
-.grp-fwd-sess{max-height:34dvh;overflow-y:auto}
-.grp-sheet .row{position:sticky;bottom:-14px;z-index:2;
-display:flex;gap:9px;justify-content:flex-end;flex-wrap:wrap;
-margin:12px -16px -14px;padding:11px 16px
-calc(11px + env(safe-area-inset-bottom));
-background:var(--card);border-top:1px solid var(--border)}
-.grp-sheet .row button{border:1px solid var(--border);
-background:var(--bg);color:var(--text);border-radius:12px;
-padding:10px 16px;cursor:pointer;min-height:44px}
-.grp-sheet .row button.primary{background:var(--text);
-color:var(--card);border-color:var(--text);font-weight:750}
-.grp-menu{position:fixed;z-index:95;display:none;min-width:176px;
-padding:6px;border-radius:14px;background:var(--card);
-border:1px solid var(--border);box-shadow:0 14px 40px rgba(0,0,0,.2)}
-.grp-menu.show{display:block}
-.grp-menu button{display:block;width:100%;text-align:left;border:0;
-background:none;color:var(--text);padding:10px 12px;
-border-radius:9px;cursor:pointer;font-size:14px}
-.grp-menu button:hover{background:var(--bg)}
-.grp-emoji{display:none;grid-template-columns:repeat(8,1fr);gap:2px;
-padding:8px 2px;max-height:190px;overflow:auto}
-.grp-emoji.show{display:grid}
-.grp-emoji button{min-width:0;border:0;background:none;font-size:24px;
-padding:7px 0;cursor:pointer;border-radius:10px}
-.grp-empty{padding:34px 18px;text-align:center;color:var(--muted);
-line-height:1.7}
-@media (max-width:1100px){
-.grp{grid-template-columns:minmax(0,1fr)}
-.grp-side{position:fixed;top:0;right:0;bottom:0;z-index:80;
-width:min(320px,86vw);border-radius:0;transform:translateX(105%);
-visibility:hidden;background:var(--card);color:var(--text);
-transition:transform .22s,visibility 0s linear .22s;
-box-shadow:-12px 0 36px rgba(0,0,0,.18);
-padding:calc(14px + env(safe-area-inset-top)) 16px
-calc(18px + env(safe-area-inset-bottom))}
-.grp-side.show{transform:none;visibility:visible;
-transition:transform .22s}
-.grp-side-close{display:inline-flex}
-.grp-side-scrim{display:block;position:fixed;inset:0;z-index:79;
-background:rgba(0,0,0,.38);opacity:0;pointer-events:none;
-transition:opacity .22s}
-.grp-side-scrim.show{opacity:1;pointer-events:auto}
-}
-
-html[data-theme="dark"] .grp-bubble{background:#2c2c34;color:#f2f2f5}
-html[data-theme="dark"] .grp-row.owner .grp-bubble{
-background:#4a3a72;color:#fff}
-
-.grp-composer{position:relative}
-.grp-emoji{position:absolute;left:8px;right:8px;bottom:calc(100% + 8px);z-index:120;
-width:auto;max-width:336px;box-sizing:border-box;
-grid-template-columns:repeat(auto-fill,minmax(40px,1fr));background:var(--card);
-border:1px solid var(--border);border-radius:18px;
-box-shadow:0 18px 50px rgba(0,0,0,.24);padding:8px;
-max-height:min(216px,36dvh);overflow-y:auto;overscroll-behavior:contain}
-
-/* 共享上下文锚定图标弹窗 (2026-12-18 老板: 以图标为锚点):
-   位置由 anchorSide() 按 #grpSideBtn 实时计算, 收回朝图标收缩。 */
-.grp{grid-template-columns:minmax(0,1fr)}
-.grp-side{position:fixed;inset:auto;top:0;left:0;
-width:min(420px,calc(100vw - 16px));
-height:auto;max-height:calc(100dvh - 16px);z-index:130;box-sizing:border-box;
-background:var(--card);color:var(--text);border:1px solid var(--border);
-border-radius:18px;box-shadow:0 18px 50px rgba(0,0,0,.26);
-padding:0 16px 16px;overflow:auto;overscroll-behavior:contain;
-visibility:hidden;opacity:0;transform:scale(.96);
-transform-origin:top right;transition:opacity .16s,transform .16s,visibility 0s linear .16s}
-.grp-side.show{visibility:visible;opacity:1;transform:none;transition:opacity .16s,transform .16s}
-.grp-side-head{position:sticky;top:0;z-index:2;background:var(--card);
-margin:0 -16px;padding:13px 16px 11px;border-bottom:1px solid var(--border)}
-.grp-side-close{display:inline-flex;min-height:40px;padding:8px 14px;background:var(--bg)}
-.grp-side-scrim{display:block;position:fixed;inset:0;z-index:129;
-background:transparent;opacity:0;pointer-events:none}
-.grp-side-scrim.show{opacity:1;pointer-events:auto}
-
-/* 群聊输入框官方私聊同款 (2026-12-18 老板截图): 群聊区底色
-   与私聊一致 #fcfcfc, 浅灰胶囊壳才看得见; 尺寸逐项对齐
-   私聊最终值 (胶囊 padding2/4, 输入42高, 工具38);
-   + 菜单窄宽180, 相机/照片/视频/文件/派任务 */
-.grp-chat,.grp-msgs{background:#fcfcfc}
-html[data-theme="dark"] .grp-chat,
-html[data-theme="dark"] .grp-msgs{background:var(--card)}
-.grp-composer{background:transparent;border:0;border-radius:0;
--webkit-backdrop-filter:none;backdrop-filter:none;
-padding:3px 6px calc(5px + env(safe-area-inset-bottom))}
-.grp-card{position:relative;border:0;border-radius:999px;
-padding:2px 4px;background:color-mix(in srgb,var(--bg) 92%,var(--card));
-box-shadow:none;transition:border-radius .18s ease}
-.grp-card textarea{display:block;width:100%;box-sizing:border-box;
-border:0;background:transparent;resize:none;outline:none;
-font:inherit;font-size:15px;line-height:21px;color:var(--text);
-min-height:42px;height:42px;max-height:118px;
-padding:9px 48px 9px 88px;scrollbar-width:none;
--ms-overflow-style:none}
-.grp-card textarea::-webkit-scrollbar{display:none;width:0;height:0}
-.grp-card textarea::placeholder{color:var(--muted);opacity:1}
-.grp-tools{display:flex;align-items:center;gap:2px;min-height:38px}
-.grp-tools .spacer{flex:1}
-.grp-card:not(.multiline) .grp-tools{position:absolute;left:4px;
-right:4px;bottom:2px;pointer-events:none}
-.grp-card:not(.multiline) .grp-tools button{pointer-events:auto}
-.grp-card.multiline{border-radius:22px;padding:5px 7px 3px}
-.grp-card.multiline textarea{padding:4px 7px 0}
-.grp-tool{width:38px;height:38px;min-width:38px;min-height:44px;
-border:0;border-radius:50%;background:transparent;color:var(--text);
-cursor:pointer;display:inline-flex;align-items:center;
-justify-content:center;padding:0}
-.grp-tool svg{width:21px;height:21px}
-.grp-tool:hover{background:color-mix(in srgb,var(--bg) 70%,var(--card))}
-.grp-tool.rec{color:#d33}
-.grp-card:not(.has-text) .grp-send{display:none!important}
-.grp-card.has-text #grpMicBtn{display:none!important}
-.grp-card.dictating #grpMicBtn{display:inline-flex!important}
-.grp-card.dictating .grp-send{display:none!important}
-.grp-send{width:40px;height:40px;min-width:40px;min-height:44px;border:0;
-border-radius:50%;background:#c9bdf0;color:#2e2450;cursor:pointer;
-display:inline-flex;align-items:center;justify-content:center;padding:0}
-.grp-send svg{width:18px;height:18px}
-.grp-attach{margin:2px 6px 0}
-.grp-attach:empty{margin:0}
-#grpQuote:not(:empty){margin:4px 8px 0}
-.grp-plusmenu{left:6px;bottom:calc(100% + 8px);width:164px;min-width:164px;
-max-width:calc(100vw - 24px);border-radius:18px;padding:6px}
-.grp-plusmenu button{display:flex;align-items:center;justify-content:flex-start;text-align:left;gap:10px;
-height:44px;min-height:44px;padding:0 12px;border-radius:12px;
-font-size:14px}
-.grp-plusmenu button svg{width:21px;height:21px;flex:0 0 auto}
-.grp-plusmenu .grp-menu-sep{height:1px;background:var(--border);
-margin:6px 4px}
-
-/* 悬浮胶囊输入框 (owner 2026-12-18): 私聊/群聊统一。桌面端输入框浮在
-   消息区上方、居中限宽 980px、带阴影; 单行全圆角胶囊, 多行大圆角卡片。 */
-@media (min-width:761px){
-.im-composer{padding:10px 22px 18px}
-.grp-composer{padding:10px 22px 18px;background:transparent;border:0}
-.im-card,.grp-card{max-width:980px;margin:0 auto;
-box-shadow:0 10px 30px rgba(0,0,0,.14),0 2px 8px rgba(0,0,0,.06)}
-.im-card:focus-within,.grp-card:focus-within{
-box-shadow:0 10px 30px rgba(0,0,0,.16),0 2px 8px rgba(0,0,0,.08)}
-.im-card:not(.multiline),.grp-card:not(.multiline){border-radius:999px}
-.im-card.multiline,.grp-card.multiline{border-radius:26px}}
-/* 对话内容通屏 + 输入胶囊去外框 (owner 2026-12-18): 桌面消息行占满,
-   胶囊只留圆角背景壳, 无边框/阴影/焦点圈。 */
-@media (min-width:761px){
-.im-row,.grp-row{max-width:100%}
-.im-card,.grp-card{border:0!important;box-shadow:none!important}
-.im-card:focus-within,.grp-card:focus-within{border:0!important;box-shadow:none!important}
-.im-composer,.grp-composer{background:transparent!important;border:0!important}
-}
-/* 对话区连外框也去掉 (owner 2026-12-18): 右侧聊天面板三端通屏 */
-@media (min-width:761px){
-.im-chat{border:0!important;box-shadow:none!important;border-radius:0!important}
-.im-panel:has(.im-chat){border:0!important;box-shadow:none!important;
-border-radius:0!important;background:transparent!important}
-}
-/* 群聊: 消息区铺满 + 顶栏/输入栏悬浮 (owner 2026-12-18)
-   背景恢复 #fcfcfc / 深色 #17171c; 顶栏胶囊; 输入栏实底。 */
-@media (min-width:761px){
-.grp-chat{position:relative;overflow:hidden;background:#fcfcfc!important}
-.grp-msgs{position:absolute!important;inset:0;padding:90px 26px 124px!important;
-background:#fcfcfc!important}
-html[data-theme="dark"] .grp-chat,html[data-theme="dark"] .grp-msgs{background:#17171c!important}
-.grp-head{position:absolute;top:10px;left:16px;right:16px;z-index:22;
-border:1px solid color-mix(in srgb,#fff 55%,var(--border))!important;
-border-radius:999px!important;padding:7px 14px!important;
-background:color-mix(in srgb,var(--card) 78%,transparent)!important;
--webkit-backdrop-filter:blur(22px) saturate(1.8);backdrop-filter:blur(22px) saturate(1.8);
-box-shadow:inset 0 1px 0 rgba(255,255,255,.55),0 8px 24px rgba(0,0,0,.10)}
-/* 底部与私聊一致: 输入区背景融进消息区, 无分界横线 */
-.grp-composer{position:absolute;bottom:0;left:0;right:0;z-index:22;
-background:transparent!important;border-top:0!important}
-.grp-card{border:1px solid color-mix(in srgb,#fff 50%,var(--border))!important;
-background:color-mix(in srgb,var(--card) 66%,transparent)!important;
-box-shadow:inset 0 1px 0 rgba(255,255,255,.55),0 10px 30px rgba(0,0,0,.10)!important}
-}
-</style>
-<div class="grp" id="grpRoot">
-  <section class="grp-chat" id="grpChat">
-    <div class="grp-head">
-      <button class="grp-back" id="grpBack" type="button"
-        aria-label="返回聊天列表">‹</button>
-      <div class="grp-title">
-        <div class="n"><span id="grpTitle">群聊</span><span
-          class="grp-dot"></span></div>
-        <div class="s" id="grpSub"></div>
-      </div>
-      <button class="grp-iconbtn" id="grpCmdBtn" type="button"
-        aria-label="指挥官自动派活开关"
-        title="领队指挥官：开（发活不用 @，先交领队拆派）">🎖</button>
-      <button class="grp-iconbtn" id="grpReviewBtn" type="button"
-        aria-label="剧本评审模式开关"
-        title="剧本评审：串行互审，最后汇总定稿">📝</button>
-      <button class="grp-iconbtn" id="grpSideBtn" type="button"
-        aria-label="共享上下文">☰</button>
-      <button class="grp-iconbtn" id="grpMoreBtn" type="button"
-        aria-label="群设置" title="群设置">⚙</button>
-    </div>
-    <div class="grp-msgs" id="grpMsgs"></div>
-    <button type="button" id="grpNewPill" class="grp-newpill"
-      hidden>有新消息 ↓</button>
-    <div class="grp-composer">
-     <div class="grp-card" id="grpCard">
-      <div class="grp-atpanel" id="grpAtPanel"></div>
-      <div class="grp-plusmenu" id="grpPlusMenu" role="menu">
-        <button type="button" data-gplus="camera"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h3l2-3h6l2 3h3v11H4Z"/><circle cx="12" cy="13" r="3.5"/></svg>相机</button>
-        <button type="button" data-gplus="photo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="9" cy="9" r="2"/><path d="m21 15-4.5-4.5L6 21"/></svg>照片</button>
-        <button type="button" data-gplus="video"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="6" width="13" height="12" rx="3"/><path d="m16 10 5-3v10l-5-3"/></svg>视频</button>
-        <button type="button" data-gplus="file"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8Z"/><path d="M14 3v5h5"/></svg>文件</button>
-        <div class="grp-menu-sep"></div>
-        <button type="button" id="grpDispatchBtn">📋 派任务</button>
-      </div>
-      <div class="grp-emoji" id="grpEmoji"></div>
-      <div class="grp-attach" id="grpAttach"></div>
-      <div id="grpQuote"></div>
-      <textarea id="grpInput" rows="1" autocomplete="off"
-        aria-label="群聊消息输入框"
-        placeholder="发活，领队指挥官拆派（不用 @）"></textarea>
-      <div class="grp-tools">
-        <button type="button" class="grp-tool" id="grpPlusBtn"
-          aria-label="添加附件与动作" aria-haspopup="menu"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg></button>
-        <button type="button" class="grp-tool" id="grpEmojiBtn"
-          aria-label="表情" aria-haspopup="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5c1 1.2 2.2 1.8 3.5 1.8s2.5-.6 3.5-1.8"/><circle cx="9" cy="9.5" r=".6" fill="currentColor"/><circle cx="15" cy="9.5" r=".6" fill="currentColor"/></svg></button>
-        <span class="spacer"></span>
-        <button type="button" class="grp-tool" id="grpMicBtn"
-          aria-label="听写"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
-        <button class="grp-send" id="grpSend" type="button"
-          aria-label="发送"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
-      </div>
-      <input type="file" id="grpFile" hidden multiple>
-     </div>
-    </div>
-  </section>
-  <aside class="grp-side" id="grpSide"></aside>
-</div>
-<div class="grp-side-scrim" id="grpSideScrim"></div>
-<div class="grp-modal" id="grpModal"><div class="grp-sheet"
-  id="grpSheet"></div></div>
-<div class="grp-menu" id="grpMenu"></div>
-<div class="grp-lightbox" id="grpLightbox">
-<button type="button" class="grp-lb-dl" id="grpLbDl"
-aria-label="下载">⬇</button><img alt="">
-<video controls playsinline style="display:none"></video></div>
-</section>
 <div class="im-embed-modal" id="embedModal" role="dialog" aria-modal="true"
 aria-labelledby="embedTitle"><div class="im-embed-sheet">
 <div class="im-embed-head"><h3 id="embedTitle"></h3>
@@ -1776,10 +1310,11 @@ except Exception:  # noqa: BLE001 - 弹窗模块缺失不拖垮私聊页
     pass
 
 CHATS_JS = r"""
+const MH_PAGE_VERSION = '20261223b';
 let WORKERS = [], META = {}, QUOTA = {}, CURRENT = null, MODE = {};
 let TARGET = '', PENDING = [], SENDING = false;
-/* 统一会话状态: {kind:'w',wid,sid} | {kind:'g',gid}; null=纯列表态。
-   私聊/群聊共用这一个变量驱动高亮与返回, 不再各用一套 (2026-12-19)。 */
+/* 统一会话状态: {kind:'w',wid,sid}; null=纯列表态。
+   驱动列表高亮与返回。 */
 let ACTIVE = null;
 let ATTACH = [], UPLOADING = false;
 let CONTRACT = null;
@@ -2391,57 +1926,14 @@ function workerSearchText(w){
     .filter(t => !t.startsWith('群聊：') &&
       !t.startsWith('项目：')).join(' ');
   /* 搜索只按名字/编号/旁聊名筛 (老板 2026-12-18):
-     匹配消息正文会让搜「项目」全员命中; 群聊/项目专用
-     旁聊人人都有, 带上会让搜「短剧」全员命中淹掉群 */
+     匹配消息正文会让搜「项目」全员命中; 旧群聊/项目专用
+     旁聊人人都有, 带上会让搜「短剧」全员命中。孤儿
+     「群聊：」旁聊不进搜索文本。 */
   return [w.label, displayLabel(w), w.worker_id, sides,
     w.is_leader ? '领队' : '成员']
     .filter(Boolean).join(' ').toLowerCase();
 }
 
-let CHAT_GROUPS = [];
-async function fetchGroups(){
-  try{
-    const d = await api('/admin/api/groups');
-    CHAT_GROUPS = (d && d.groups) || [];
-    renderWorkers();
-  }catch(e){ /* 群聊拉不到不堵私聊列表 */ }
-}
-setInterval(() => { if(!document.hidden) fetchGroups(); }, 15000);
-function groupSearchText(g){
-  /* 群只按群名筛: 带成员名会让搜「88」误带群 */
-  return [g.title, '群聊']
-    .filter(Boolean).join(' ').toLowerCase();
-}
-function groupItemHtml(g){
-  const unread = Number(g.unread) || 0;
-  const pinned = !!g.pinned, muted = !!g.muted;
-  return '<div class="im-worker-wrap' + (pinned ? ' pinned' : '') +
-    '" data-wrap="group:' + esc(g.id) + '" data-key="g:' +
-    esc(g.id) + '">' +
-    '<button type="button" class="im-worker' +
-    (ACTIVE && ACTIVE.kind === 'g' && ACTIVE.gid === g.id
-     ? ' active' : '') + '" data-group="' +
-    esc(g.id) + '">' +
-    '<span style="position:relative;flex:0 0 auto;display:inline-flex">' +
-    '<span class="im-avatar" style="width:44px;height:44px;' +
-    'font-size:15px;background:linear-gradient(135deg,#7c5cff,#38b6ff);' +
-    'color:#fff;display:inline-flex;align-items:center;' +
-    'justify-content:center;border-radius:50%">群</span>' +
-    (unread ? '<span class="im-avatar-badge' +
-      (muted ? ' muted' : '') + '">' +
-      esc(unread > 99 ? '99+' : unread) + '</span>' : '') +
-    '</span>' +
-    '<span class="im-wmain"><span class="im-wrow">' +
-    '<span class="im-wname">' + esc(g.title || '群聊') +
-    (pinned ? ' 📌' : '') + (muted ? ' 🔕' : '') + '</span>' +
-    '<span class="im-leader-tag">群聊</span>' +
-    (g.last_at ? '<span class="im-wtime">' +
-      esc(fmtTime(g.last_at)) + '</span>' : '') +
-    '</span>' +
-    '<span class="im-wsub">' +
-    esc((g.member_ids || []).length) + ' 人</span>' +
-    '</span></button></div>';
-}
 function renderWorkers(){
   if(typeof DRAG !== 'undefined' && DRAG) return;
   const q = $('#imSearch').value.trim().toLowerCase();
@@ -2460,7 +1952,7 @@ function renderWorkers(){
       '" data-key="w:' + esc(w.worker_id) + '">' +
       '<button type="button" class="im-worker' +
       (w.is_leader ? ' leader' : '') +
-      (ACTIVE && ACTIVE.kind === 'w' && ACTIVE.wid === w.worker_id && !document.getElementById('imRoot').classList.contains('show-group') ? ' active' : '') +
+      (ACTIVE && ACTIVE.kind === 'w' && ACTIVE.wid === w.worker_id ? ' active' : '') +
       '" data-worker="' + esc(w.worker_id) + '">' +
       '<span style="position:relative;flex:0 0 auto;display:inline-flex">' +
       listAvatarHtml(w, 44) +
@@ -2480,12 +1972,8 @@ function renderWorkers(){
       (sub ? '<span class="im-wsub">' + esc(sub) + '</span>' : '') +
       quotaBarHtml(w.worker_id) + '</span></button></div>';
   });
-  const groupItems = CHAT_GROUPS.filter(g => !q ||
-    groupSearchText(g).includes(q)).map(g => ({
-      key: 'g:' + g.id, html: groupItemHtml(g)}));
   const items = list.map((w, i) => ({
-      key: 'w:' + w.worker_id, html: workerItems[i]}))
-    .concat(groupItems);
+      key: 'w:' + w.worker_id, html: workerItems[i]}));
   const order = (CHAT_PREFS && CHAT_PREFS.order) || [];
   if(order.length){
     const idx = new Map(order.map((k, i) => [k, i]));
@@ -2572,10 +2060,9 @@ function renderTabs(){
         '<button type="button" class="im-renamebtn" data-rename="' +
         esc(s.session_id) + '" aria-label="改旁聊名" ' +
         'title="改名">✎</button>' +
-        (isGroupSess ? '' :
-          '<button type="button" class="im-archivebtn" ' +
-          'data-archive="' + esc(s.session_id) +
-          '" aria-label="归档旁聊" title="归档">归档</button>') +
+        '<button type="button" class="im-archivebtn" ' +
+        'data-archive="' + esc(s.session_id) +
+        '" aria-label="归档旁聊" title="归档">归档</button>' +
         '</div>';
     }).join('');
     if(!sides.length){
@@ -2613,7 +2100,7 @@ function fileBadge(name){
 function fileKind(name){
   if(/^voice-\d+s\./i.test(String(name || ''))) return 'audio';
   const ext = fileExt(name);
-  if(['png','jpg','jpeg','gif','webp','bmp','svg','avif'].includes(ext))
+  if(['png','jpg','jpeg','gif','webp','bmp','svg','avif','heic','heif','jfif','tif','tiff'].includes(ext))
     return 'image';
   if(['mp4','mov','webm','mkv','m4v'].includes(ext)) return 'video';
   if(['mp3','wav','m4a','aac','ogg','flac','opus'].includes(ext))
@@ -2835,7 +2322,8 @@ async function enrichFileCards(){
   const wid = CURRENT ? CURRENT.worker_id : '';
   const label = CURRENT ? CURRENT.label : '';
   const wraps = [...document.querySelectorAll(
-    '#msgList .im-filewrap[data-lookup]')];
+    '#msgList .im-filewrap[data-lookup]')]
+    .filter(w => !w.querySelector('.im-filemedia'));
   const queue = wraps.slice();
   const worker = async () => { while(queue.length){
     const wrap = queue.shift();
@@ -2906,6 +2394,8 @@ async function enrichFileCards(){
       const wkind = w.kind || kind;
       if(['image', 'video', 'audio'].includes(wkind) &&
          w.stream_url){
+        if(wrap.dataset.kind !== wkind)
+          wrap.dataset.kind = wkind;
         wrap.innerHTML = mediaCardHtml(
           wkind, w.thumb_url && wkind === 'image'
             ? w.thumb_url : w.stream_url,
@@ -3061,6 +2551,9 @@ let CHAT_STICK = true;
    (owner 2026-12-16 上翻被拽底)。 */
 let CHAT_RENDERING = false;
 let CHAT_SCROLL_SUPPRESS_UNTIL = 0;
+/* 用户最近一次主动滚动时刻: 异步媒体撑高恢复锚点前先看它,
+   用户已继续上滑就绝不把视图拽回旧锚点 (2026-12-23)。 */
+let CHAT_USER_SCROLL_AT = 0;
 function chatDistBottom(box){
   return box.scrollHeight - box.scrollTop - box.clientHeight;
 }
@@ -3081,29 +2574,35 @@ function chatStickBottom(force){
   });
 }
 let NEW_MSG_COUNT = 0;
+/* SSE delta 已计过的新消息文本: 轮询随后拉到服务端同条
+   不许再计一次 (2026-12-23 胶囊计数乱跳)。 */
+const COUNTED_DELTA = new Map();
+function countedDeltaText(m){
+  const t = String((m && m.text) || '').trim();
+  if(!t || !COUNTED_DELTA.has(t)) return false;
+  const fresh = Date.now() - COUNTED_DELTA.get(t) < 600000;
+  if(fresh) COUNTED_DELTA.delete(t);
+  return fresh;
+}
 function msgId(m){
   return (m.seq!=null?('seq:'+m.seq):'') ||
     ((m.kind||'')+'|'+(m.at||'')+'|'+String(m.text||'').slice(0,200));
 }
 function chatAtBottom(box){
-  if(chatDistBottom(box)<120) return true;
-  const rows=box.querySelectorAll('.im-row');
-  const last=rows[rows.length-1];
-  return !!last && last.getBoundingClientRect().bottom <=
-    box.getBoundingClientRect().bottom + 4;
+  /* 只认距底距离: 末行 rect 在重渲染媒体塌陷时会误报到底,
+     把上翻中的贴底误打开、媒体撑高后拽回底 (2026-12-23)。 */
+  return chatDistBottom(box)<120;
 }
 function updateNewPill(){
   const box=$('#msgList'), pill=$('#newMsgPill');
   if(!box||!pill) return;
-  if(chatAtBottom(box)){
-    NEW_MSG_COUNT=0; CHAT_STICK=true; clearCurrentUnread();
-    pill.hidden=true;
-    return;
-  }
-  /* 离底快速回底 (owner 2026-12-16): 上翻无新消息也要有
-     官方浅紫条数胶囊, 不能只在有新消息时才显示。
-     贴底态 (刚打开/渲染中) 不闪现。 */
+  /* 贴底只由用户意图决定 (上滑关、滑回底/点胶囊/发消息/
+     切会话开), 本函数只读不写: 重渲染时媒体塌陷会让距底
+     假性变小, 在这里误开贴底正是上滑被拽回底的根因
+     (2026-12-23 复发根治)。 */
   if(CHAT_STICK){ NEW_MSG_COUNT=0; pill.hidden=true; return; }
+  /* 离底快速回底: 上翻无新消息也要有官方浅紫条数胶囊,
+     不能只在有新消息时才显示。 */
   let below=0;
   const bb=box.getBoundingClientRect().bottom;
   box.querySelectorAll('.im-row').forEach(r=>{
@@ -3112,15 +2611,13 @@ function updateNewPill(){
   pill.hidden=false;
   pill.textContent = NEW_MSG_COUNT>0
     ? NEW_MSG_COUNT+' 条新消息 ↓'
-    : (below>0 ? below+' 条消息 ↓' : '回到底部 ↓');
+    : (below>0 ? '下方 '+below+' 条 ↓' : '回到底部 ↓');
 }
 function noteNewMessages(n){
   // 当前会话贴底不计数, 离底才累计 (owner 2026-12-17
   // 对话框内新消息 16 计数): 贴底态或实际距底近都清零,
   // 不把贴底期间到达的消息攒到上翻时再显示。
-  const box = $('#msgList');
-  if(CHAT_STICK || (box && chatAtBottom(box))){
-    CHAT_STICK = true;
+  if(CHAT_STICK){
     NEW_MSG_COUNT = 0;
   }else{
     NEW_MSG_COUNT += Math.max(0, Number(n) || 0);
@@ -3152,9 +2649,12 @@ function chatGoBottom(){
   NEW_MSG_COUNT = 0;
   const pill = $('#newMsgPill');
   if(pill) pill.hidden = true;
-  chatStickBottom(true);
-  setTimeout(() => chatStickBottom(true), 60);
-  setTimeout(() => chatStickBottom(true), 350);
+  clearCurrentUnread();
+  /* 延迟贴底不带 force: 点胶囊后马上上滑, 定时器不能再
+     把人拽回底 (2026-12-23)。 */
+  chatStickBottom();
+  setTimeout(chatStickBottom, 60);
+  setTimeout(chatStickBottom, 350);
 }
 function renderMessages(preserveScroll){
   const box = $('#msgList');
@@ -3269,7 +2769,7 @@ function renderMessages(preserveScroll){
       if(r.bottom > top){ anchorIdx = i; anchorOff = r.top - top; anchorMid = row.dataset.mid || ''; }
     });
   }
-  /* 无变化不重建 (2026-12-18 群聊回跳同查私聊): 整表
+  /* 无变化不重建 (2026-12-18 回跳修复): 整表
      innerHTML 会销毁 video/img 反复加载塌陷; HTML 没变
      就保留现有 DOM (含已 enrich 的媒体), 不动滚动。 */
   if(html === box._lastHtml && box.children.length){
@@ -3277,9 +2777,27 @@ function renderMessages(preserveScroll){
     return;
   }
   box._lastHtml = html;
+  /* 已 enrich 的媒体节点整表重建时原样搬回 (2026-12-23):
+     销毁重建会让图片/视频反复变回占位再陆续弹出, 上滑
+     看着跳; 搬节点保住已加载媒体, enrich 只补新附件。 */
+  const savedWraps = new Map();
+  box.querySelectorAll('.im-filewrap[data-lookup]').forEach(w => {
+    if(!w.querySelector('.im-filemedia')) return;
+    const k = w.dataset.lookup + '|' + w.dataset.kind;
+    if(!savedWraps.has(k)) savedWraps.set(k, []);
+    savedWraps.get(k).push(w);
+  });
+  const renderAt = Date.now();
   CHAT_RENDERING = true;
   CHAT_SCROLL_SUPPRESS_UNTIL = Date.now() + 400;
   box.innerHTML = html;
+  if(savedWraps.size){
+    box.querySelectorAll('.im-filewrap[data-lookup]').forEach(w => {
+      const q = savedWraps.get(
+        w.dataset.lookup + '|' + w.dataset.kind);
+      if(q && q.length) w.replaceWith(q.shift());
+    });
+  }
   /* 翻页锚定 (owner 2026-12-16 翻页回底): prepend 后按
      首个可见行序号偏移恢复, 异步媒体撑高再恢复同一锚点,
      绝不走贴底。 */
@@ -3301,18 +2819,17 @@ function renderMessages(preserveScroll){
     setTimeout(chatStickBottom, 60);
     setTimeout(chatStickBottom, 350);
   }else if(anchorIdx >= 0){
-    const row = box.querySelectorAll('.im-row')[anchorIdx];
-    if(row){
-      const top = box.getBoundingClientRect().top;
-      box.scrollTop += row.getBoundingClientRect().top - top - anchorOff;
-    }else box.scrollTop = keepTop;
+    restoreAnchor();
   }else{
     box.scrollTop = keepTop;
   }
   requestAnimationFrame(() => { CHAT_RENDERING = false; });
   const mediaSettled = () => {
     if(CHAT_STICK && !preserveScroll) chatStickBottom();
-    else if(anchorIdx >= 0) restoreAnchor();
+    /* 用户在本次渲染后已继续上滑: 不恢复旧锚点拽人
+       (2026-12-23)。 */
+    else if(anchorIdx >= 0 &&
+            CHAT_USER_SCROLL_AT <= renderAt) restoreAnchor();
   };
   box.querySelectorAll('img,video').forEach(el => {
     el.addEventListener('load', mediaSettled);
@@ -3320,6 +2837,7 @@ function renderMessages(preserveScroll){
   });
   enrichFileCards().then(mediaSettled);
   requestAnimationFrame(updateNewPill);
+  restorePendingAnchor();
 }
 async function loadOlder(){
   if(LOADING_OLDER || !CURRENT) return;
@@ -3338,10 +2856,10 @@ async function loadOlder(){
       CURRENT.messages = older.concat(CURRENT.messages || []);
       CURRENT.has_more_older = d.conversation.has_more_older;
       CURRENT.messages_total = d.conversation.messages_total;
-      const box=$('#msgList'), pH=box.scrollHeight, pT=box.scrollTop;
+      /* 只靠 renderMessages(true) 的锚点恢复保位, 不再
+         二次按高度差改 scrollTop 与锚点打架 (2026-12-23)。 */
       renderMessages(true);
       CHAT_SCROLL_SUPPRESS_UNTIL=Date.now()+400;
-      box.scrollTop = pT + (box.scrollHeight - pH);
     }else{
       CURRENT.has_more_older = false;
     }
@@ -3729,6 +3247,82 @@ function saveDetailCache(){
   }, 300);
 }
 function detailKey(wid, sid){ return wid + '|' + (sid || ''); }
+/* 页面版本自检 (2026-12-23 真机复发根因): 部署后开着的
+   旧页面轮询照跑旧 JS, 修了也到不了人手里。详情接口回带
+   page_version, 不一致时: 贴底且没在打字就存锚点自动
+   刷新; 上滑看历史/打字中只弹提示条, 点了再刷新并
+   恢复到原锚点, 不打断阅读。 */
+let MH_UPDATE_SHOWN = false;
+function mhSaveAnchorAndReload(){
+  try{
+    const box = $('#msgList');
+    let mid = '', off = 0;
+    if(box && !CHAT_STICK){
+      const top = box.getBoundingClientRect().top;
+      for(const row of box.querySelectorAll('.im-row')){
+        const r = row.getBoundingClientRect();
+        if(r.bottom > top){
+          mid = row.dataset.mid || ''; off = r.top - top; break;
+        }
+      }
+    }
+    sessionStorage.setItem('musehub-restore-anchor',
+      JSON.stringify({wid: CURRENT ? CURRENT.worker_id : '',
+        sid: TARGET, mid: mid, off: off,
+        stick: !!CHAT_STICK}));
+  }catch(e){}
+  location.reload();
+}
+function checkPageVersion(d){
+  if(!d || !d.page_version ||
+     d.page_version === MH_PAGE_VERSION || MH_UPDATE_SHOWN)
+    return;
+  MH_UPDATE_SHOWN = true;
+  const typing = ($('#composer') || {}).value;
+  if(CHAT_STICK && !typing && !SENDING){
+    setTimeout(mhSaveAnchorAndReload, 800);
+    return;
+  }
+  const bar = document.createElement('div');
+  bar.className = 'im-updatebar';
+  bar.innerHTML = '<span>有新版本，刷新后生效</span>' +
+    '<button type="button">刷新</button>';
+  bar.querySelector('button').addEventListener(
+    'click', mhSaveAnchorAndReload);
+  document.body.appendChild(bar);
+}
+let MH_RESTORE_TRIES = 0;
+function restorePendingAnchor(){
+  let saved = null;
+  try{ saved = JSON.parse(sessionStorage.getItem(
+    'musehub-restore-anchor') || 'null'); }catch(e){}
+  if(!saved || !CURRENT ||
+     String(saved.wid) !== String(CURRENT.worker_id) ||
+     String(saved.sid || '') !== String(TARGET || '')) return;
+  const box = $('#msgList');
+  if(!box) return;
+  const done = () => { try{ sessionStorage.removeItem(
+    'musehub-restore-anchor'); }catch(e){} };
+  if(saved.stick || !saved.mid){
+    CHAT_STICK = true; chatStickBottom(); done(); return;
+  }
+  const row = [...box.querySelectorAll('.im-row')]
+    .find(r => r.dataset.mid === saved.mid);
+  if(row){
+    CHAT_STICK = false;
+    const top = box.getBoundingClientRect().top;
+    CHAT_SCROLL_SUPPRESS_UNTIL = Date.now() + 400;
+    box.scrollTop += row.getBoundingClientRect().top - top -
+      (saved.off || 0);
+    done(); updateNewPill(); return;
+  }
+  /* 锚点在更早分页里: 逐页往前加载找, 最多 10 页 */
+  if(CURRENT.has_more_older && MH_RESTORE_TRIES < 10 &&
+     !LOADING_OLDER){
+    MH_RESTORE_TRIES++;
+    loadOlder().then(() => restorePendingAnchor());
+  }else done();
+}
 async function fetchDetail(wid, sid, sync, peek){
   const key = detailKey(wid, sid) + (sync ? '|sync' : '') +
     (peek ? '|peek' : '');
@@ -3746,6 +3340,7 @@ async function fetchDetail(wid, sid, sync, peek){
           {timeout_ms: sync ? 4000 : 60000});
         DETAIL_CACHE[detailKey(wid, sid)] = d;
         saveDetailCache();
+        checkPageVersion(d);
         return d;
       }catch(e){ lastErr = e; }
     }
@@ -3756,6 +3351,7 @@ async function fetchDetail(wid, sid, sync, peek){
   finally{ delete DETAIL_INFLIGHT[key]; }
 }
 function applyDetail(wid, sid, d){
+  sid = String(sid || '');
   if(!CURRENT || CURRENT.worker_id !== wid || TARGET !== sid)
     CHAT_STICK = true;
   ACTIVE = {kind:'w', wid:wid, sid:sid};
@@ -3831,7 +3427,8 @@ setInterval(async () => {
       return;
     const msgs = (d.conversation && d.conversation.messages) || [];
     const freshMsgs = msgs.filter(m =>
-      !prevIds.has(msgId(m)) &&
+      m.kind !== 'owner' && !prevIds.has(msgId(m)) &&
+      !countedDeltaText(m) &&
       ((+m.seq||0) > maxSeq && maxSeq>0 ||
        (maxSeq===0 && (Date.parse(m.at||'')||0) > maxAt && maxAt>0)));
     // 草稿补全同 seq 文本变长/完成标志翻转也要刷新,
@@ -3947,6 +3544,7 @@ function handleStreamEvent(wid, ev){
         session_id: TARGET || null, source: 'delta'}]);
       renderMessages(true);
       if(CHAT_STICK) chatStickBottom();
+      COUNTED_DELTA.set(finalText, Date.now());
       noteNewMessages(1);
     }
     // 附件/成稿即时刷新当前会话
@@ -4638,7 +4236,6 @@ document.addEventListener('click', async ev => {
   if(btn.dataset.longPressed){
     delete btn.dataset.longPressed; return;
   }
-  $('#imRoot').classList.remove('show-group');
   // 手动点技师同未读查看: 有未读直达对应主/旁会话贴底
   // 清零, 无未读进主会话 (owner 2026-12-17)。
   const wid = btn.getAttribute('data-worker');
@@ -4650,6 +4247,7 @@ document.addEventListener('click', async ev => {
 });
 $('#backBtn').addEventListener('click', () => leaveChatView(false));
 $('#msgList').addEventListener('wheel', ev => {
+  CHAT_USER_SCROLL_AT = Date.now();
   if(ev.deltaY < 0) CHAT_STICK = false;
 }, {passive: true});
 let _touchY = null;
@@ -4657,6 +4255,7 @@ $('#msgList').addEventListener('touchstart', ev => {
   _touchY = ev.touches[0].clientY;
 }, {passive: true});
 $('#msgList').addEventListener('touchmove', ev => {
+  CHAT_USER_SCROLL_AT = Date.now();
   if(_touchY !== null && ev.touches[0].clientY > _touchY + 6)
     CHAT_STICK = false;
 }, {passive: true});
@@ -4669,6 +4268,7 @@ document.addEventListener('click', ev => {
   chatGoBottom();
 }, true);
 $('#msgList').addEventListener('keydown', ev => {
+  CHAT_USER_SCROLL_AT = Date.now();
   if(['ArrowUp','PageUp','Home'].includes(ev.key))
     CHAT_STICK = false;
 });
@@ -4680,13 +4280,19 @@ $('#msgList').addEventListener('scroll', () => {
   if(CHAT_RENDERING || Date.now() < CHAT_SCROLL_SUPPRESS_UNTIL){
     // 渲染撑高时 scrollTop 不变、距底变大, 不能误判离底
     // 把贴底计数攒起来; 只有用户上拖才关贴底。
-    if(movedUp && chatDistBottom(box) > 160) CHAT_STICK = false;
+    if(movedUp && chatDistBottom(box) > 160){
+      CHAT_STICK = false;
+      CHAT_USER_SCROLL_AT = Date.now();
+    }
     updateNewPill();
     if(box.scrollTop < 80 && !CHAT_STICK) loadOlder();
     return;
   }
+  CHAT_USER_SCROLL_AT = Date.now();
   const dist = chatDistBottom(box);
-  if(dist < 120 || chatAtBottom(box)){
+  if(dist < 120){
+    /* 用户自己滑回底部附近才重新贴底并清未读。 */
+    if(!CHAT_STICK) clearCurrentUnread();
     CHAT_STICK = true;
     NEW_MSG_COUNT = 0;
     const pill = $('#newMsgPill');
@@ -5831,7 +5437,7 @@ function renderSwitch(){
     const sub = m.status || w.status || '';
     return '<button type="button" class="im-worker' +
       (w.is_leader ? ' leader' : '') +
-      (ACTIVE && ACTIVE.kind === 'w' && ACTIVE.wid === w.worker_id && !document.getElementById('imRoot').classList.contains('show-group') ? ' active' : '') +
+      (ACTIVE && ACTIVE.kind === 'w' && ACTIVE.wid === w.worker_id ? ' active' : '') +
       '" data-switch="' + esc(w.worker_id) + '">' +
       '<span style="position:relative;flex:0 0 auto;display:inline-flex">' +
       listAvatarHtml(w, 44) +
@@ -6457,7 +6063,7 @@ function leaveChatView(){
   return true;
 }
 /* 面板/抽屉/弹窗/会话菜单开着时, 系统返回只关最上层,
-   不跳级回私聊列表 (与群聊共享上下文面板同口径)。 */
+   不跳级回私聊列表。 */
 function closeTopChatOverlay(){
   if($('#forwardModal').classList.contains('show')){
     closeForward(); return true;
@@ -6553,7 +6159,7 @@ function dragApply(){
 }
 function dragSwapCheck(){
   if(!DRAG) return;
-  /* 不等高行 (群行矮/成员行高) 真机口径: 按拖动开始时
+  /* 不等高行真机口径: 按拖动开始时
      快照的内容坐标中心判定目标槽位, 不读实时 rect,
      占位移动引起的行位移不会反馈成来回跳/重叠。 */
   const list = $('#workerList');
@@ -6585,7 +6191,7 @@ function dragAutoScroll(){
   DRAG.raf = requestAnimationFrame(dragAutoScroll);
 }
 document.addEventListener('pointerdown', ev => {
-  const btn = ev.target.closest('[data-worker],[data-group]');
+  const btn = ev.target.closest('[data-worker]');
   if(!btn || DRAG) return;
   if(ev.pointerType === 'mouse' && ev.button !== 0) return;
   if($('#imSearch') && $('#imSearch').value.trim()) return;
@@ -6689,1690 +6295,18 @@ async function endDrag(ev){
 }
 document.addEventListener('pointerup', endDrag);
 document.addEventListener('pointercancel', endDrag);
-document.addEventListener('click', ev => {
-  const gbtn = ev.target.closest('[data-group]');
-  if(!gbtn) return;
-  if(gbtn.dataset.longPressed){
-    delete gbtn.dataset.longPressed; return;
-  }
-  openGroupChat(gbtn.getAttribute('data-group'));
-});
-
 autoGrow(); updateComposer(); fitViewport();
-window.openGroupChat = function(gid){
-  const root = $('#imRoot');
-  root.classList.add('show-group'); root.classList.add('show-chat');
-  ACTIVE = {kind:'g', gid:gid};
-  CURRENT = null; TARGET = null;
-  if(typeof CURRENT_G !== 'undefined') CURRENT_G = gid;
-  /* 不把 group 写进 URL: 刷新回聊天列表 */
-  history.replaceState({musehubGroup:1}, '', '/admin/chats');
-  if(typeof loadGroups === 'function')
-    loadGroups(true).then(() => {
-      if(typeof enterGroup === 'function') enterGroup(false);
-    }).catch(() => {});
-  renderWorkers();
-};
-window.closeGroupChat = function(){
-  const root = $('#imRoot');
-  root.classList.remove('show-group');
-  root.classList.remove('show-chat');
-  if(typeof CURRENT_G !== 'undefined') CURRENT_G = null;
-  if(typeof CURRENT !== 'undefined') CURRENT = null;
-  if(typeof TARGET !== 'undefined') TARGET = null;
-  history.replaceState({}, '', '/admin/chats?list=1');
-  fetchGroups();
-};
-$('#newGroupBtn').addEventListener('click', async () => {
-  /* 先开弹窗再后台刷新成员, 不等接口 (点不了/没反应修复) */
-  if(typeof MEMBERS !== 'undefined' && MEMBERS.length &&
-     typeof newGroupSheet === 'function'){
-    newGroupSheet();
-    if(typeof loadGroups === 'function')
-      loadGroups(true).then(() => {
-        if(document.querySelector('#grpModal.show') &&
-           typeof newGroupSheet === 'function') newGroupSheet();
-      }).catch(() => {});
-    return;
-  }
-  if(typeof loadGroups === 'function')
-    await loadGroups(true).catch(() => {});
-  if(typeof newGroupSheet === 'function') newGroupSheet();
-});
-window.syncNativeGroups = function(gs){
-  CHAT_GROUPS = gs || []; renderWorkers();
-};
-fetchGroups();
 loadAll().catch(e => {
   $('#workerList').innerHTML = '<p class="result bad" ' +
     'style="padding:10px">' + esc(e.message) + '</p>';
 });
 
-let GROUPS = [], MEMBERS = [], CURRENT_G = null;
-const GRP_URL = '/admin/chats';
-let G_ATTACH = [], G_QUOTE = '', G_MENTIONS = new Set();
-/* 滚动贴底状态 (2026-12-18 回跳修复): 与私聊 CHAT_STICK
-   同口径。旧逻辑每 5 秒轮询整表 innerHTML 重建, 图片/视频
-   元素被销毁重建反复加载、高度塌陷再撑高, 且贴底只在
-   show-chat 时执行 (PC 首屏没点过群就没有该类), 到底后
-   被撑高顶上去一截。现: 无变化跳过重渲染 + 贴底/锚点
-   双模式 + 媒体加载后校正。 */
-let G_STICK = true, G_RENDER_SIG = '', G_LAST_SCROLL = 0;
-let G_SUPPRESS_UNTIL = 0;
-/* 快速回底胶囊 + 上次群恢复 (老板 2026-12-18): 与私聊
-   NEW_MSG_COUNT / musehub-last-chat 同口径。 */
-let G_NEW_COUNT = 0, G_LAST_MSG_N = -1, G_LAST_GID = '';
-function saveLastGroup(){
-  try{ if(CURRENT_G) localStorage.setItem(
-    'musehub-last-group', CURRENT_G); }catch(e){}
-}
-function lastGroupId(){
-  try{ return localStorage.getItem('musehub-last-group') || ''; }
-  catch(e){ return ''; }
-}
-function gAtBottom(box){
-  if(gDistBottom(box) < 120) return true;
-  const rows = box.querySelectorAll('.grp-row,.grp-sys');
-  const last = rows[rows.length - 1];
-  return !!last && last.getBoundingClientRect().bottom <=
-    box.getBoundingClientRect().bottom + 4;
-}
-function updateGroupPill(){
-  const box = $g('#grpMsgs'), pill = $g('#grpNewPill');
-  if(!box || !pill) return;
-  if(!currentGroup()){ pill.hidden = true; return; }
-  if(gAtBottom(box)){
-    G_NEW_COUNT = 0; G_STICK = true; pill.hidden = true;
-    return;
-  }
-  if(G_STICK){ G_NEW_COUNT = 0; pill.hidden = true; return; }
-  const comp = document.querySelector('.grp-composer');
-  if(comp) pill.style.bottom = (comp.offsetHeight + 14) + 'px';
-  let below = 0;
-  const bb = box.getBoundingClientRect().bottom;
-  box.querySelectorAll('.grp-row,.grp-sys').forEach(r => {
-    if(r.getBoundingClientRect().top >= bb - 4) below++;
-  });
-  pill.hidden = false;
-  pill.textContent = G_NEW_COUNT > 0
-    ? G_NEW_COUNT + ' 条新消息 ↓'
-    : (below > 0 ? below + ' 条消息 ↓' : '回到底部 ↓');
-}
-function gDistBottom(box){
-  return box.scrollHeight - box.scrollTop - box.clientHeight;
-}
-function gStickBottom(force){
-  const box = $g('#grpMsgs');
-  if(!box || (!G_STICK && !force)) return;
-  G_SUPPRESS_UNTIL = Date.now() + 300;
-  box.scrollTop = box.scrollHeight;
-  requestAnimationFrame(() => {
-    if(G_STICK || force){
-      G_SUPPRESS_UNTIL = Date.now() + 300;
-      box.scrollTop = box.scrollHeight;
-    }
-  });
-}
-const $g = s => document.querySelector(s);
-function gToast(text){
-  const old = document.getElementById('grpToast');
-  if(old) old.remove();
-  const el = document.createElement('div');
-  el.id = 'grpToast'; el.textContent = text;
-  el.style.cssText = 'position:fixed;left:50%;bottom:110px;' +
-    'transform:translateX(-50%);z-index:120;background:#222;' +
-    'color:#fff;padding:10px 16px;border-radius:999px;' +
-    'font-size:14px;max-width:86vw;text-align:center';
-  document.body.appendChild(el);
-  setTimeout(() => el.remove(), 3200);
-}
-function gTime(v){
-  if(!v) return '';
-  const fmt = typeof fmtLocalTime === 'function' ? fmtLocalTime
-    : (typeof fmtLocal === 'function' ? fmtLocal : null);
-  if(fmt){
-    const s = fmt(v);
-    if(s){
-      const today = typeof todayLocal === 'function'
-        ? todayLocal() : '';
-      return today && s.startsWith(today) ? s.slice(11) : s.slice(5);
-    }
-  }
-  const d = new Date(v), now = new Date();
-  const hm = d.toLocaleTimeString([], {hour:'2-digit',
-    minute:'2-digit', hour12:false});
-  if(d.toDateString() === now.toDateString()) return hm;
-  return (d.getMonth()+1) + '-' + d.getDate() + ' ' + hm;
-}
-function currentGroup(){
-  return GROUPS.find(g => g.id === CURRENT_G) || null;
-}
-async function loadGroups(keep){
-  const d = await api('/admin/api/groups');
-  GROUPS = d.groups || []; MEMBERS = d.members || [];
-  if(!keep || !currentGroup()){
-    const q = new URLSearchParams(location.search).get('group');
-    const last = lastGroupId();
-    CURRENT_G = (q && GROUPS.some(g => g.id === q)) ? q
-      : (last && GROUPS.some(g => g.id === last)) ? last
-      : (GROUPS[0] ? GROUPS[0].id : null);
-  }
-  if(window.syncNativeGroups) syncNativeGroups(GROUPS); renderGroupChat(); renderGroupSide();
-}
-function enterGroup(push){
-  saveLastGroup();
-  $g('#grpRoot').classList.add('show-chat');
-  const g = currentGroup();
-  if(g && g.unread){
-    g.unread = 0; if(window.syncNativeGroups) syncNativeGroups(GROUPS);
-    api('/admin/api/groups/' + g.id + '/mark-read',
-      {method:'POST', body:'{}'}).catch(() => {});
-  }
-  scrollGroupBottom();
-}
-function anchorSide(){
-  const el = $g('#grpSide'), btn = $g('#grpSideBtn');
-  if(!el || !btn) return;
-  const vw = innerWidth, vh = innerHeight, gap = 8;
-  const w = Math.min(420, vw - 16);
-  el.style.width = w + 'px';
-  const a = btn.getBoundingClientRect();
-  let left = a.right - w;
-  left = Math.max(8, Math.min(left, vw - w - 8));
-  const top = Math.max(8, a.bottom + gap);
-  el.style.left = left + 'px';
-  el.style.top = top + 'px';
-  el.style.maxHeight = (vh - top - 8) + 'px';
-  el.style.transformOrigin =
-    Math.max(0, Math.min(a.left + a.width / 2 - left, w)) + 'px ' +
-    Math.max(0, a.top + a.height / 2 - top) + 'px';
-}
-function openSide(){
-  anchorSide();
-  $g('#grpSide').classList.add('show');
-  $g('#grpSideScrim').classList.add('show');
-  if(!(history.state && history.state.musehubGroupSide))
-    history.pushState({musehubGroup:1, musehubGroupSide:1},
-      '', GRP_URL);
-}
-function closeSide(fromPop){
-  const was = $g('#grpSide').classList.contains('show');
-  $g('#grpSide').classList.remove('show');
-  $g('#grpSideScrim').classList.remove('show');
-  if(was && !fromPop &&
-     history.state && history.state.musehubGroupSide){
-    /* 手动关面板 (返回钮/遮罩/右滑) 只回对话框: 用
-       replaceState 撤掉面板那层历史, 不能 history.back()——
-       back 触发 popstate 时面板已关, 处理会顺手 leaveGroup
-       直接跳到群聊列表 (2026-12-17 真机反馈)。撤层后
-       再按系统返回, 才从对话框回列表。 */
-    const inChat = false;
-    history.replaceState(inChat ? {musehubGroup:1} : {},
-      '', GRP_URL);
-  }
-}
-function leaveGroup(fromPop){
-  $g('#grpRoot').classList.remove('show-chat');
-  $g('#grpSide').classList.remove('show');
-  $g('#grpSideScrim').classList.remove('show');
-  if(window.closeGroupChat) closeGroupChat();
-}
-function scrollGroupBottom(){
-  G_STICK = true;
-  G_NEW_COUNT = 0;
-  const pill = $g('#grpNewPill');
-  if(pill) pill.hidden = true;
-  gStickBottom(true);
-  setTimeout(() => gStickBottom(true), 60);
-  setTimeout(() => gStickBottom(true), 350);
-}
-function renderGroupChat(){
-  const g = currentGroup();
-  if(!g){
-    $g('#grpTitle').textContent = '群聊';
-    $g('#grpSub').textContent = '';
-    $g('#grpMsgs').innerHTML =
-      '<div class="grp-empty">新建群聊后，成员自动开专用旁聊；' +
-      '<br>@ 谁谁回复，共享上下文全群可见。</div>';
-    const pill0 = $g('#grpNewPill');
-    if(pill0) pill0.hidden = true;
-    return;
-  }
-  $g('#grpTitle').textContent = g.title;
-  const cmdOn = g.commander !== false;
-  const reviewOn = g.mode === 'review';
-  const cmdBtn = $g('#grpCmdBtn');
-  if(cmdBtn){
-    cmdBtn.classList.toggle('cmd-off', !cmdOn || reviewOn);
-    cmdBtn.title = reviewOn
-      ? '当前剧本评审模式，点按切回指挥官派活'
-      : cmdOn
-        ? '领队指挥官：开（发活不用 @，先交领队拆派）点按关闭'
-        : '指挥官：关（不 @ 只沉淀）点按开启';
-  }
-  const revBtn = $g('#grpReviewBtn');
-  if(revBtn){
-    revBtn.classList.toggle('cmd-off', !reviewOn);
-    revBtn.title = reviewOn
-      ? '剧本评审：开（串行互审，领队汇总）点按切回指挥官'
-      : '剧本评审：点按开启（@谁按@顺序串行互审，领队汇总）';
-  }
-  const grpIn = $g('#grpInput');
-  const projPhase = (g.commander_project || {}).phase || 'executing';
-  if(grpIn) grpIn.placeholder = reviewOn
-    ? '发剧本要求，串行互审汇总（@谁按@顺序）'
-    : !cmdOn
-    ? '发消息 @谁回复'
-    : projPhase === 'confirming'
-      ? '先跟指挥官确认项目细节，确认后回「确认开始」'
-      : '发活，领队指挥官拆派（不用 @）';
-  const cr = g.commander_round;
-  const crTxt = cr ? '🎖第' + cr.round + '轮' +
-    ({running:'执行中 ' + ((cr.targets||[]).length-(cr.pending||[]).length) + '/' + (cr.targets||[]).length,
-      accepting:'验收中', done:'已汇总', stopped:'已停止',
-      failed:'失败'}[cr.status] || cr.status) + ' · ' : '';
-  const phaseTxt = cmdOn ? ({confirming:'待确认细节 · ',
-    executing:'执行调度中 · ', done:'已汇总完成 · '}[projPhase] || '') : '';
-  const rv = g.review;
-  const rvTxt = reviewOn && rv ? '📝评审' +
-    ({running:'第' + Math.min((rv.idx||0)+1,(rv.order||[]).length) + '/' + (rv.order||[]).length + '棒',
-      done:'已定稿', stopped:'已停止', failed:'已中断'}[rv.status] || rv.status) + ' · ' : '';
-  $g('#grpSub').textContent = g.member_ids.length + ' 位成员 · ' +
-    (reviewOn ? '📝剧本评审 · ' + rvTxt
-      : (cmdOn ? '🎖指挥官开 · ' : '指挥官关 · ') + phaseTxt + crTxt) +
-    g.members.map(m => m.label).join('、');
-  const msgs = g.messages || [];
-  const box = $g('#grpMsgs');
-  /* 无变化不重渲染: 5 秒轮询整表重建会销毁 video/img
-     元素反复加载并塌陷高度, 是回跳主因。签名含消息全文
-     与附件, 有新消息/附件/已读变化才重建。 */
-  const sig = g.id + '|' + JSON.stringify(msgs);
-  if(sig === G_RENDER_SIG && box.children.length){
-    updateGroupPill(); return;
-  }
-  /* 离底期间新消息累计进胶囊 (同私聊 noteNewMessages);
-     切群重置基线, 贴底不清零不累计。 */
-  if(G_LAST_GID !== g.id){
-    G_LAST_GID = g.id; G_LAST_MSG_N = msgs.length;
-    G_NEW_COUNT = 0;
-  }else if(msgs.length > G_LAST_MSG_N){
-    if(!G_STICK && !gAtBottom(box))
-      G_NEW_COUNT += msgs.length - G_LAST_MSG_N;
-    G_LAST_MSG_N = msgs.length;
-  }else G_LAST_MSG_N = msgs.length;
-  G_RENDER_SIG = sig;
-  let anchorMid = '', anchorOff = 0;
-  const keepTop = box.scrollTop;
-  if(!G_STICK){
-    const top = box.getBoundingClientRect().top;
-    [...box.querySelectorAll('.grp-row,.grp-sys')].forEach(row => {
-      if(anchorMid) return;
-      const r = row.getBoundingClientRect();
-      if(r.bottom > top){
-        anchorMid = row.dataset.mid || '';
-        anchorOff = r.top - top;
-      }
-    });
-  }
-  G_SUPPRESS_UNTIL = Date.now() + 400;
-  box.innerHTML = msgs.map((m, i) => {
-    if(m.kind === 'system')
-      return '<div class="grp-sys" data-mid="' + esc(m.id) + '">' +
-        esc(String(m.text || '')
-          .replace(/\[\[hatch_widget:[^\]]*\]\]/g, '').trim()) +
-        (m.resend_wid
-          ? '<button type="button" class="grp-resend" ' +
-            'data-gresend="' + esc(m.id) + '">重发</button>'
-          : '') + '</div>';
-    const owner = m.kind === 'owner';
-    const read = owner && msgs.slice(i+1)
-      .some(x => x.kind === 'member');
-    const cleanText = String(m.text || '')
-      .replace(/\[\[hatch_widget:[^\]]*\]\]/g, '').trim();
-    const opts = (!owner && Array.isArray(m.options))
-      ? m.options.filter(o => typeof o === 'string' && o.trim())
-      : [];
-    const laterOwner = msgs.slice(i+1)
-      .filter(x => x.kind === 'owner')
-      .map(x => String(x.text || '').trim());
-    const optHtml = opts.length
-      ? '<div class="grp-options">' + opts.map(o =>
-          '<button type="button" class="grp-optbtn' +
-          (laterOwner.includes(o.trim()) ? ' picked' : '') +
-          '" data-gopt="' + esc(o) + '"' +
-          (laterOwner.length ? ' disabled' : '') + '>' +
-          esc(o) + '</button>').join('') + '</div>'
-      : '';
-    /* 附件内联: 图片/视频/音频直接显示 (媒体在上文字在下,
-       不再挂重复文件卡); 普通文件才文件卡。落盘附件走群
-       文件通道, 未落盘的走成员私聊文件通道按 rel_path 取。 */
-    const attUrl = a => a.stored_name
-      ? '/admin/api/groups/' + g.id + '/file/' +
-        encodeURIComponent(a.stored_name)
-      : (a.rel_path && a.worker_id
-        ? '/admin/api/chats/' +
-          encodeURIComponent(a.worker_id) + '/file?name=' +
-          encodeURIComponent(a.rel_path)
-        : '');
-    const kindOf = a => (/^voice-\d+s\./i.test(a.name || '')
-        ? 'audio' : a.kind) || (/\.(png|jpe?g|gif|webp|bmp|svg|avif)$/i
-        .test(a.name || '') ? 'image'
-      : /\.(mp4|mov|webm|mkv|m4v)$/i.test(a.name || '') ? 'video'
-      : /\.(mp3|wav|m4a|ogg|flac|aac|opus)$/i.test(a.name || '')
-        ? 'audio' : 'file');
-    let media = '', files = '';
-    const gDl = a => '<button type="button" class="grp-mediadl" ' +
-      'data-gdownload="' + esc(attUrl(a)) + '" data-gname="' +
-      esc(a.name || '') + '" aria-label="下载">⬇</button>';
-    (m.attachments || []).forEach(a => {
-      const url = attUrl(a), kind = kindOf(a);
-      if(url && kind === 'image')
-        media += '<div class="grp-media"><img loading="lazy" ' +
-          'decoding="async" data-gmedia="' +
-          esc(url) + '" data-gname="' + esc(a.name || '') +
-          '" alt="' + esc(a.name || '图片') + '">' + gDl(a) + '</div>';
-      else if(url && kind === 'video')
-        media += '<div class="grp-media"><video controls ' +
-          'playsinline preload="metadata" data-gmedia="' +
-          esc(url) + '" data-gname="' + esc(a.name || '') +
-          '"></video>' +
-          '<button type="button" class="grp-lb-open" ' +
-          'data-glb-video="' + esc(url) + '" data-gname="' +
-          esc(a.name || '') + '" aria-label="灯箱播放">⛶</button>' +
-          gDl(a) + '</div>';
-      else if(url && kind === 'audio')
-        media += '<div class="grp-media"><div class="grp-voicebar" ' +
-          'data-gvoice-play="1">' +
-          '<button type="button" class="play" ' +
-          'aria-label="播放语音">▶</button>' +
-          '<span class="voice-main">' +
-          '<span class="wave">▂▅▇▅▃▆▂▅▃▅▇</span>' +
-          '<input type="range" class="voice-prog" min="0" ' +
-          'max="1000" value="0" aria-label="语音进度"></span>' +
-          '<span class="voice-time">0:00 / --:--</span>' +
-          '<button type="button" class="voice-dl" ' +
-          'data-gdownload="' + esc(url) + '" data-gname="' +
-          esc(a.name || '') + '" aria-label="下载语音">⬇</button>' +
-          '<audio preload="metadata" data-gmedia="' + esc(url) +
-          '"></audio></div></div>';
-      else
-        files += '<a class="grp-file" href="#" data-gfile="' +
-          esc(a.stored_name || '') + '" data-grel="' +
-          esc(a.rel_path || '') + '" data-gwid="' +
-          esc(a.worker_id || '') + '" data-gname="' +
-          esc(a.name || '') + '">📎 ' +
-          esc(a.name || '附件') + '</a>';
-      if(a.error && !a.stored_name)
-        files += '<div class="grp-att-err">' + esc(a.error) +
-          '</div>';
-    });
-    const ava = owner ? '<div class="grp-bava owner">老板</div>'
-      : '<div class="grp-bava"><img alt="" src="' +
-        '/admin/api/chats/' + encodeURIComponent(m.worker_id) +
-        '/avatar" onerror="this.remove()">' +
-        esc((m.label || '?').slice(0,2)) + '</div>';
-    return '<div class="grp-row ' + (owner ? 'owner' : '') +
-      '" data-mid="' + esc(m.id) + '" data-text="' +
-      esc(cleanText.slice(0,500)) + '">' + ava +
-      '<div class="grp-bmain"><div class="grp-bhead">' +
-      esc(owner ? '老板' : (m.label || '')) + ' ' +
-      esc(gTime(m.at)) + '</div>' +
-      (m.quote ? '<div class="grp-quote">引用「' + esc(m.quote) +
-        '」</div>' : '') + media +
-      ((cleanText || optHtml)
-        ? '<div class="grp-bubble' +
-          (optHtml ? ' has-options' : '') + '">' +
-          esc(cleanText) + optHtml + '</div>' : '') + files +
-      (owner ? '<div class="grp-read' + (read ? ' read' : '') +
-        '">' + (read ? '已读' : '已送达') + '</div>' : '') +
-      '</div></div>';
-  }).join('') || '<div class="grp-empty">群里发第一条，@ 成员开聊。</div>';
-  const restoreAnchor = () => {
-    if(G_STICK){ gStickBottom(); return; }
-    const row = anchorMid &&
-      box.querySelector('[data-mid="' + anchorMid + '"]');
-    if(row){
-      const top = box.getBoundingClientRect().top;
-      G_SUPPRESS_UNTIL = Date.now() + 400;
-      box.scrollTop +=
-        row.getBoundingClientRect().top - top - anchorOff;
-    }else box.scrollTop = keepTop;
-  };
-  box._gRestoreAnchor = restoreAnchor;
-  if(G_STICK){
-    gStickBottom();
-    setTimeout(gStickBottom, 60);
-    setTimeout(gStickBottom, 350);
-  }else restoreAnchor();
-  hydrateGroupMedia();
-  updateGroupPill();
-}
-/* 群媒体流式播放 (老板 2026-12-21 根治视频黑屏): 旧版
-   逐个整包下载 blob 才赋值, 群里几百 MB 媒体排队堵住
-   最新视频。改短期票据直连 FileResponse Range 流式:
-   图片 lazy、视频近视口才挂 src、音频 metadata, 不再
-   整包预下载全群媒体。灯箱同口径。 */
-const G_TICKETS = {};
-async function gMediaTicket(url, force){
-  let ticketUrl = '';
-  let m = url.match(/^\/admin\/api\/groups\/([^/]+)\/file\//);
-  if(m) ticketUrl = '/admin/api/groups/' + m[1] + '/file-ticket';
-  else{
-    m = url.match(/^\/admin\/api\/chats\/([^/]+)\/file\?name=([^&]+)/);
-    if(m) ticketUrl = '/admin/api/chats/' + m[1] +
-      '/file-ticket?name=' + m[2];
-  }
-  if(!ticketUrl) return '';
-  const cached = G_TICKETS[ticketUrl];
-  if(!force && cached && cached.exp * 1000 > Date.now() + 600000)
-    return cached.ticket;
-  if(!force && cached && cached.promise) return cached.promise;
-  const promise = (async () => {
-    const res = await fetch(ticketUrl, {headers:
-      {'Authorization':'Bearer ' + SESSION}});
-    if(!res.ok) throw new Error('ticket ' + res.status);
-    const d = await res.json();
-    G_TICKETS[ticketUrl] = {ticket: d.ticket, exp: d.expires_at};
-    return d.ticket;
-  })();
-  G_TICKETS[ticketUrl] = {promise};
-  try{ return await promise; }
-  catch(e){ delete G_TICKETS[ticketUrl]; throw e; }
-}
-async function gStreamUrl(url, force){
-  const ticket = await gMediaTicket(url, force);
-  if(!ticket) return url;
-  return url + (url.includes('?') ? '&' : '?') +
-    'ticket=' + encodeURIComponent(ticket);
-}
-function gOpenLightbox(kind, streamUrl, dlUrl, name){
-  const box = $g('#grpLightbox');
-  const img = box.querySelector('img');
-  const video = box.querySelector('video');
-  box.dataset.dlUrl = dlUrl || '';
-  box.dataset.dlName = name || '';
-  if(kind === 'video'){
-    img.style.display = 'none'; img.removeAttribute('src');
-    video.style.display = ''; video.src = streamUrl;
-    video.play().catch(() => {});
-  }else{
-    video.pause(); video.removeAttribute('src'); video.load();
-    video.style.display = 'none';
-    img.style.display = ''; img.src = streamUrl;
-  }
-  box.classList.add('show');
-}
-function gCloseLightbox(){
-  const box = $g('#grpLightbox');
-  const video = box.querySelector('video');
-  if(video){ video.pause(); video.removeAttribute('src');
-    video.load(); }
-  box.classList.remove('show');
-}
-async function hydrateGroupMedia(){
-  const els = [...document.querySelectorAll(
-    '[data-gmedia]:not([data-gloaded])')];
-  const assign = async el => {
-    const url = el.getAttribute('data-gmedia');
-    if(!url || el.dataset.gloaded) return;
-    el.dataset.gloaded = '1';
-    const box = $g('#grpMsgs');
-    const prevH = el.getBoundingClientRect().height;
-    const settled = () => {
-      if(G_STICK){ gStickBottom(); return; }
-      updateGroupPill();
-      const delta = el.getBoundingClientRect().height - prevH;
-      if(delta && box &&
-         el.getBoundingClientRect().bottom <
-         box.getBoundingClientRect().top + 4){
-        G_SUPPRESS_UNTIL = Date.now() + 400;
-        box.scrollTop += delta;
-      }
-    };
-    el.addEventListener('load', settled);
-    el.addEventListener('loadedmetadata', settled);
-    try{
-      el.src = await gStreamUrl(url);
-      if(el.tagName === 'IMG'){
-        if(el.complete) settled();
-        el.onclick = async () => {
-          try{ gOpenLightbox('image', await gStreamUrl(url),
-            url, el.getAttribute('data-gname') || ''); }
-          catch(e){ gToast('图片加载失败，请刷新后再试'); }
-        };
-      }
-      el.addEventListener('error', async () => {
-        if(el.dataset.gretried || !el.src) return;
-        el.dataset.gretried = '1';
-        try{ el.src = await gStreamUrl(url, true); }
-        catch(e){ /* 保留控件, 老板可点下载 */ }
-      }, {once: true});
-    }catch(e){
-      if(el.tagName === 'IMG')
-        el.outerHTML = '<div class="grp-att-err">' +
-          '附件加载失败，刷新再试</div>';
-    }
-  };
-  const videos = els.filter(el => el.tagName === 'VIDEO');
-  els.filter(el => el.tagName !== 'VIDEO')
-    .forEach(el => { assign(el); });
-  if(!videos.length) return;
-  if(!('IntersectionObserver' in window)){
-    videos.forEach(el => { assign(el); }); return;
-  }
-  const io = new IntersectionObserver(entries => {
-    entries.forEach(en => {
-      if(en.isIntersecting){ io.unobserve(en.target);
-        assign(en.target); }
-    });
-  }, {root: $g('#grpMsgs'), rootMargin: '600px 0px'});
-  videos.forEach(el => io.observe(el));
-}
-/* 群语音条播放: 与私聊同口径 (图标/进度/时长/失败明示) */
-function gFmtVoiceTime(s){
-  if(!isFinite(s) || s < 0) return '--:--';
-  s = Math.round(s);
-  return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
-}
-function gSyncVoiceBar(bar){
-  const audio = bar.querySelector('audio');
-  if(!audio) return;
-  const playing = !audio.paused && !audio.ended;
-  bar.classList.toggle('playing', playing);
-  const btn = bar.querySelector('.play');
-  if(btn){
-    btn.textContent = playing ? '❚❚' : '▶';
-    btn.setAttribute('aria-label', playing ? '暂停语音' : '播放语音');
-  }
-  const time = bar.querySelector('.voice-time');
-  if(time) time.textContent = gFmtVoiceTime(audio.currentTime) +
-    ' / ' + gFmtVoiceTime(audio.duration);
-  const prog = bar.querySelector('.voice-prog');
-  if(prog && document.activeElement !== prog)
-    prog.value = audio.duration
-      ? Math.round(audio.currentTime / audio.duration * 1000) : 0;
-}
-['loadedmetadata','durationchange','timeupdate','play','pause',
- 'ended'].forEach(t => document.addEventListener(t, ev => {
-  const a = ev.target;
-  if(!a || a.tagName !== 'AUDIO') return;
-  const bar = a.closest('[data-gvoice-play]');
-  if(bar) gSyncVoiceBar(bar);
-}, true));
-document.addEventListener('error', ev => {
-  const a = ev.target;
-  if(!a || a.tagName !== 'AUDIO') return;
-  const bar = a.closest('[data-gvoice-play]');
-  if(!bar || !a.src) return;
-  if(!bar.dataset.retried){ bar.dataset.retried = '1'; a.load(); return; }
-  gSyncVoiceBar(bar);
-  gToast('语音加载失败，请刷新后再试');
-}, true);
-document.addEventListener('click', ev => {
-  const bar = ev.target.closest('[data-gvoice-play]');
-  if(!bar || ev.target.closest('.voice-prog') ||
-     ev.target.closest('[data-gdownload]')) return;
-  const audio = bar.querySelector('audio');
-  if(!audio) return;
-  if(!audio.src){ gToast('语音加载中，稍等再点'); return; }
-  document.querySelectorAll('[data-gvoice-play] audio')
-    .forEach(a => { if(a !== audio) a.pause(); });
-  if(audio.paused){
-    if(audio.ended) audio.currentTime = 0;
-    if(audio.readyState === 0) audio.load();
-    const p = audio.play();
-    if(p) p.catch(() => {
-      gSyncVoiceBar(bar);
-      gToast('语音播放失败，请再点一次');
-    });
-  }else audio.pause();
-  gSyncVoiceBar(bar);
-});
-document.addEventListener('input', ev => {
-  const prog = ev.target.closest('.voice-prog');
-  if(!prog) return;
-  const bar = prog.closest('[data-gvoice-play]');
-  const audio = bar && bar.querySelector('audio');
-  if(!audio || !audio.duration) return;
-  audio.currentTime = Number(prog.value) / 1000 * audio.duration;
-  const time = bar.querySelector('.voice-time');
-  if(time) time.textContent = gFmtVoiceTime(audio.currentTime) +
-    ' / ' + gFmtVoiceTime(audio.duration);
-});
-function memberRoleTag(m){
-  if(m.role === 'leader')
-    return m.label.includes('领队') ? '' : ' · 领队';
-  return m.role === 'leader' ? ' · 领队' : '';
-}
-function reviewCardHtml(g){
-  if(g.mode !== 'review') return '';
-  const rv = g.review;
-  const labelOf = w => (g.members.find(m=>m.worker_id===w)||{}).label || w;
-  let html = '<h3 style="margin-top:16px">📝 剧本评审</h3>' +
-    '<div class="grp-sub" style="white-space:normal">串行互审：第一棒初稿，中间逐个互审改稿，最后一棒汇总定稿；后一棒拿到前面全部产出，失败停链。发剧本要求即开链，@ 谁按 @ 顺序，不 @ 按群成员顺序，领队最后汇总。</div>';
-  if(rv && (rv.order||[]).length){
-    const st = {running:'评审中',done:'已汇总定稿',stopped:'已停止',failed:'已中断'}[rv.status]||rv.status;
-    html += '<div class="grp-sub" style="white-space:normal">状态：' + esc(st) +
-      (rv.topic ? '<br>题目：' + esc(String(rv.topic).slice(0,200)) : '') + '</div>' +
-      '<div class="grp-members">' + rv.order.map((w,i) =>
-        '<div class="grp-member"><span class="nm">' + esc(labelOf(w)) + '</span>' +
-        '<span class="st">' + (i < (rv.idx||0) ? '已交稿'
-          : rv.status==='running' && i === (rv.idx||0) ? '评审中…' : '待评审') +
-        (i === rv.order.length-1 ? ' · 汇总定稿' : i === 0 ? ' · 初稿' : ' · 互审') +
-        '</span></div>').join('') + '</div>';
-    if(rv.status==='running')
-      html += '<div class="grp-concl"><button type="button" data-review-action="stop">停止评审</button></div>';
-  }
-  return html;
-}
-function commanderCardHtml(g){
-  const cr = g.commander_round;
-  const proj = g.commander_project || {};
-  const phaseName = {confirming:'待确认细节（老板确认后派活）',
-    executing:'执行调度中', done:'已汇总完成'}[proj.phase] || '执行调度中';
-  const projHtml = '<div class="grp-sub" style="white-space:normal">' +
-    '项目阶段：' + esc(phaseName) +
-    '<br>流程：确认细节 → 指挥官派活 → 技师群里汇报传文件 → 等齐验收追派汇总，全过程在群里。' +
-    (proj.brief ? '<br>' + esc(String(proj.brief).slice(0,800)) : '') +
-    '</div>';
-  if(!cr) return '<h3 style="margin-top:16px">🎖 指挥官</h3>' + projHtml;
-  const labelOf = w => (g.members.find(m=>m.worker_id===w)||{}).label || w;
-  const st = {running:'执行中',accepting:'领队验收中',done:'已汇总',stopped:'已停止',failed:'失败'}[cr.status]||cr.status;
-  const rows = (cr.targets||[]).map(w =>
-    '<div class="grp-member"><span class="nm">' + esc(labelOf(w)) + '</span>' +
-    '<span class="st">' + ((cr.pending||[]).includes(w) ? '等待回复' : '已回') +
-    ' · ' + esc(String((cr.tasks||{})[w]||'').slice(0,60)) + '</span></div>').join('');
-  const btn = (a,t) => '<button type="button" data-cmd-action="' + a + '">' + t + '</button>';
-  let acts = '';
-  if(cr.status==='running'||cr.status==='accepting') acts += btn('stop','停止');
-  if(cr.status==='stopped'||cr.status==='accepting') acts += btn('resume','继续指挥');
-  if(!(cr.pending||[]).length) acts += btn('retry_failed','重试失败') + btn('resummarize','重新汇总');
-  return '<h3 style="margin-top:16px">🎖 指挥官 · 第' + cr.round + '轮 ' + st + '</h3>' +
-    projHtml +
-    '<div class="grp-members">' + rows + '</div>' +
-    (acts ? '<div class="grp-concl">' + acts + '</div>' : '');
-}
-function renderGroupSide(){
-  const g = currentGroup();
-  if(!g){ $g('#grpSide').innerHTML = ''; return; }
-  const stHtml = m => {
-    const s = m.session || {};
-    if(s.status === 'ready')
-      return '<span class="st">专用旁聊已开通</span>';
-    if(s.status === 'archived')
-      return '<span class="st">已归档</span>';
-    const retry = '<button type="button" class="grp-retry" ' +
-      'data-session-retry="' + esc(m.worker_id) + '">重试开通</button>';
-    if(s.status === 'failed')
-      return '<span class="st failed">开通失败' +
-        (s.error ? '：' + esc(String(s.error).slice(0, 80)) : '') +
-        '</span>' + retry;
-    if(s.status === 'creating'){
-      const age = s.started_at
-        ? Date.now() / 1000 - s.started_at : 0;
-      if(age > 150)
-        return '<span class="st failed">开通超时</span>' + retry;
-      return '<span class="st">开通中…' +
-        (s.error ? esc(s.error) : '') + '</span>';
-    }
-    return '<span class="st">未开通</span>' + retry;
-  };
-  $g('#grpSide').innerHTML =
-    '<div class="grp-side-head"><h3>共享上下文</h3>' +
-    '<button type="button" class="grp-side-close" ' +
-    'id="grpSideClose" aria-label="返回群聊">‹ 返回</button></div>' +
-    '<div class="grp-sub" style="white-space:normal;margin-top:8px">' +
-    '入群自动专用旁聊；' +
-    '@ 时把成员、结论与最近群聊注入该成员旁聊。' +
-    '群讨论不登记任务，转派单才走正式链。</div>' +
-    reviewCardHtml(g) + commanderCardHtml(g) +
-    '<h3 style="margin-top:16px">成员 · 专用旁聊</h3>' +
-    '<div class="grp-members">' + g.members.map(m =>
-      '<div class="grp-member"><span class="nm">' + esc(m.label) +
-      memberRoleTag(m) + '</span>' + stHtml(m) + '</div>').join('') +
-    '</div>' +
-    '<h3 style="margin-top:16px">结论</h3>' +
-    ((g.conclusions || []).map(c =>
-      '<div class="grp-concl ' + c.status + '">' +
-      '<span class="tag">' + (c.status === 'done' ? '已定' : '待定') +
-      '</span>' + esc(c.text) + '<br>' +
-      '<button data-concl-toggle="' + c.id + '">' +
-      (c.status === 'done' ? '改待定' : '改已定') + '</button>' +
-      '<button data-concl-dispatch="' + c.id + '">转派单</button>' +
-      '<button data-concl-del="' + c.id + '">删除</button></div>'
-    ).join('') || '<div class="grp-sub">暂无结论，长按消息可沉淀。</div>') +
-    '<button class="grp-new" id="grpAddConcl" type="button">' +
-    '+ 添加结论</button>';
-}
-let GRP_ANCHOR = null;
-document.addEventListener('click', ev => {
-  const t = ev.target.closest('button,a,[role="button"]');
-  if(t && !t.closest('#grpSheet')) GRP_ANCHOR = t;
-}, true);
-function anchorSheet(){
-  const sheet = $g('#grpSheet');
-  const vw = innerWidth, vh = innerHeight, gap = 8;
-  const w = Math.min(420, vw - 16);
-  sheet.style.width = w + 'px';
-  sheet.style.maxHeight = (vh - 16) + 'px';
-  const a = GRP_ANCHOR && GRP_ANCHOR.isConnected
-    ? GRP_ANCHOR.getBoundingClientRect() : null;
-  if(!a || (!a.width && !a.height)){
-    sheet.style.left = ((vw - w) / 2) + 'px';
-    sheet.style.top = Math.max(8, (vh - sheet.offsetHeight) / 2) + 'px';
-    sheet.style.transformOrigin = '50% 50%'; return;
-  }
-  const h = sheet.offsetHeight;
-  let left = a.right > vw / 2 ? a.right - w : a.left;
-  left = Math.max(8, Math.min(left, vw - w - 8));
-  let top = a.bottom + gap;
-  if(top + h > vh - 8) top = a.top - gap - h;
-  top = Math.max(8, Math.min(top, Math.max(8, vh - h - 8)));
-  sheet.style.left = left + 'px';
-  sheet.style.top = top + 'px';
-  sheet.style.maxHeight = (vh - top - 8) + 'px';
-  sheet.style.transformOrigin =
-    (a.left + a.width / 2 - left) + 'px ' +
-    (a.top + a.height / 2 - top) + 'px';
-}
-function openSheet(html){
-  /* 群区未打开时 display:none, 弹窗/菜单/灯箱挪到 body
-     才看得见 (加号点不了根因)。 */
-  ['#grpModal', '#grpMenu', '#grpLightbox',
-   '#grpSideScrim'].forEach(sel => {
-    const el = $g(sel);
-    if(el && el.parentNode !== document.body)
-      document.body.appendChild(el);
-  });
-  $g('#grpSheet').innerHTML = html;
-  $g('#grpModal').classList.add('show');
-  anchorSheet();
-  requestAnimationFrame(anchorSheet); }
-function closeSheet(){ $g('#grpModal').classList.remove('show'); }
-function memberPicker(checked, dispatchOnly){
-  return '<div class="grp-pick">' + MEMBERS
-    .filter(m => !dispatchOnly || m.dispatch_enabled)
-    .map(m => '<label><input type="checkbox" value="' +
-      esc(m.worker_id) + '"' +
-      (checked.includes(m.worker_id) ? ' checked' : '') + '><span>' +
-      esc(m.label) + memberRoleTag(m) + '</span>' +
-      '</label>').join('') + '</div>';
-}
-function pickedValues(){
-  return [...$g('#grpSheet').querySelectorAll(
-    'input[type="checkbox"]:checked')].map(x => x.value);
-}
-function newGroupSheet(){
-  openSheet('<h3>新建群聊</h3>' +
-    '<input type="text" id="sheetTitle" placeholder="群名" maxlength="60">' +
-    '<div class="grp-sub">选成员，入群自动开专用旁聊</div>' +
-    memberPicker([], false) +
-    '<div class="row"><button data-close>取消</button>' +
-    '<button class="primary" id="sheetCreate">创建</button></div>');
-  $g('#sheetCreate').onclick = async () => {
-    try{
-      const d = await api('/admin/api/groups', {method:'POST',
-        body: JSON.stringify({
-          title: $g('#sheetTitle').value,
-          member_ids: pickedValues()})});
-      CURRENT_G = d.group.id; closeSheet();
-      await loadGroups(true);
-      if(window.openGroupChat) openGroupChat(CURRENT_G);
-      gToast('群聊已创建，专用旁聊开通中');
-    }catch(e){ gToast(e.message); }
-  };
-}
-function manageSheet(){
-  const g = currentGroup(); if(!g) return;
-  openSheet('<h3>群设置</h3>' +
-    '<input type="text" id="sheetTitle" maxlength="60" value="' +
-    esc(g.title) + '">' +
-    '<div class="grp-sub">成员（新增自动开专用旁聊，移出自动归档）</div>' +
-    memberPicker(g.member_ids, false) +
-    '<div class="row"><button id="sheetDelete" ' +
-    'style="margin-right:auto;color:#d33">解散群聊</button>' +
-    '<button data-close>取消</button>' +
-    '<button class="primary" id="sheetSave">保存</button></div>');
-  $g('#sheetSave').onclick = async () => {
-    try{
-      const picked = pickedValues();
-      await api('/admin/api/groups/' + g.id + '/rename',
-        {method:'POST', body: JSON.stringify({
-          title: $g('#sheetTitle').value})});
-      await api('/admin/api/groups/' + g.id + '/members',
-        {method:'POST', body: JSON.stringify({
-          add: picked.filter(w => !g.member_ids.includes(w)),
-          remove: g.member_ids.filter(w => !picked.includes(w))})});
-      closeSheet(); await loadGroups(true);
-      gToast('群设置已保存');
-    }catch(e){ gToast(e.message); }
-  };
-  $g('#sheetDelete').onclick = async () => {
-    if(!confirm('解散群聊？将清除群记录和群文件、归档成员专用旁聊，且不可恢复。')) return;
-    await api('/admin/api/groups/' + g.id + '/delete',
-      {method:'POST', body:'{}'});
-    if(lastGroupId() === g.id){
-      try{ localStorage.removeItem('musehub-last-group'); }
-      catch(e){}
-    }
-    CURRENT_G = null; closeSheet(); leaveGroup(false);
-    await loadGroups(false); gToast('群聊已解散');
-  };
-}
-function dispatchSheet(text){
-  const g = currentGroup(); if(!g) return;
-  openSheet('<h3>派任务</h3>' +
-    '<textarea id="sheetText" rows="4">' + esc(text || '') +
-    '</textarea>' +
-    '<input type="text" id="sheetOut" placeholder="期望产出">' +
-    '<input type="text" id="sheetAcc" placeholder="验收标准">' +
-    '<div class="grp-sub">选成员直发；带群共享上下文，契约随正文</div>' +
-    memberPicker([], true) +
-    '<div class="row"><button data-close>取消</button>' +
-    '<button class="primary" id="sheetDispatch">派单</button></div>');
-  $g('#sheetDispatch').onclick = async () => {
-    try{
-      const d = await api('/admin/api/groups/' + g.id + '/dispatch',
-        {method:'POST', body: JSON.stringify({
-          worker_ids: pickedValues(),
-          text: $g('#sheetText').value,
-          expected_output: $g('#sheetOut').value,
-          acceptance: $g('#sheetAcc').value,
-          attachments: G_ATTACH})});
-      closeSheet(); await loadGroups(true); scrollGroupBottom();
-      gToast(d.ok ? '已转派单' : '部分派单失败，见群系统消息');
-    }catch(e){ gToast(e.message); }
-  };
-}
-async function sendGroup(){
-  const g = currentGroup();
-  if(!g){ gToast('先新建群聊'); return; }
-  const text = $g('#grpInput').value.trim();
-  if(!text && !G_ATTACH.length) return;
-  const mentions = [...G_MENTIONS];
-  $g('#grpInput').value = ''; G_MENTIONS.clear();
-  grpComposerSync();
-  const attachments = G_ATTACH; G_ATTACH = [];
-  renderAttach();
-  const quote = G_QUOTE; G_QUOTE = ''; renderQuote();
-  try{
-    const d = await api('/admin/api/groups/' + g.id + '/send',
-      {method:'POST', body: JSON.stringify({
-        text: text, mentions: mentions, quote: quote,
-        attachments: attachments})});
-    await loadGroups(true); scrollGroupBottom();
-    if(d.commander)
-      gToast('🎖 指挥官已自动派活 ' +
-        d.mentions.length + ' 位');
-    else if(d.mentions && d.mentions.length)
-      gToast('已 @ ' + d.mentions.length + ' 位，回复生成中');
-  }catch(e){ gToast('发送失败：' + e.message); }
-}
-/* 输入框私聊同款: 单行胶囊/多行卡片, 空显麦克风有字显发送 */
-function grpComposerSync(){
-  const t = $g('#grpInput'), card = $g('#grpCard');
-  if(!t || !card) return;
-  t.style.height = '46px';
-  const need = t.scrollHeight + 2;
-  t.style.height = Math.max(46, Math.min(need, 128)) + 'px';
-  card.classList.toggle('multiline', need > 54);
-  card.classList.toggle('has-text',
-    !!t.value.trim() || G_ATTACH.length > 0);
-}
-function renderAttach(){
-  grpComposerSync();
-  $g('#grpAttach').innerHTML = G_ATTACH.map((a, i) =>
-    '<span class="grp-chip">📎 ' + esc(a.name) +
-    ' <button data-att-del="' + i + '">×</button></span>').join('');
-}
-function renderQuote(){
-  $g('#grpQuote').innerHTML = G_QUOTE
-    ? '<div class="grp-quote">引用「' + esc(G_QUOTE) +
-      '」 <button id="grpQuoteDel" style="border:0;background:none;' +
-      'cursor:pointer">×</button></div>' : '';
-  const del = $g('#grpQuoteDel');
-  if(del) del.onclick = () => { G_QUOTE = ''; renderQuote(); };
-}
-async function uploadGroupFile(file){
-  const g = currentGroup(); if(!g) return;
-  const fd = new FormData(); fd.append('file', file);
-  const res = await fetch('/admin/api/groups/' + g.id + '/upload',
-    {method:'POST',
-     headers:{'Authorization':'Bearer ' + SESSION}, body: fd});
-  const d = await res.json().catch(() => ({}));
-  if(!res.ok) throw new Error(d.detail || '上传失败');
-  G_ATTACH.push(d.file); renderAttach();
-}
-$g('#grpBack').onclick = () => leaveGroup(false);
-$g('#grpSend').onclick = sendGroup;
-$g('#grpInput').addEventListener('keydown', ev => {
-  if(atState && $g('#grpAtPanel').classList.contains('show')){
-    if(ev.key === 'ArrowDown' || ev.key === 'ArrowUp'){
-      ev.preventDefault();
-      const n = atState.items.length;
-      atState.idx = (atState.idx +
-        (ev.key === 'ArrowDown' ? 1 : -1) + n) % n;
-      $g('#grpAtPanel').querySelectorAll('[data-at]')
-        .forEach((b, i) =>
-          b.classList.toggle('active', i === atState.idx));
-      return;
-    }
-    if((ev.key === 'Enter' && !ev.shiftKey) || ev.key === 'Tab'){
-      ev.preventDefault();
-      pickAt(atState.items[atState.idx].worker_id); return;
-    }
-    if(ev.key === 'Escape'){ closeAt(); return; }
-  }
-  if(ev.key === 'Enter' && !ev.shiftKey){
-    ev.preventDefault(); sendGroup();
-  }
-});
-$g('#grpSideBtn').onclick = () => {
-  if($g('#grpSide').classList.contains('show')) closeSide(false);
-  else openSide();
-};
-$g('#grpSideScrim').onclick = () => closeSide(false);
-$g('#grpMoreBtn').onclick = manageSheet;
-$g('#grpReviewBtn').onclick = async () => {
-  const g = currentGroup(); if(!g) return;
-  const next = g.mode === 'review' ? 'commander' : 'review';
-  try{
-    await api('/admin/api/groups/' + g.id + '/mode',
-      {method:'POST', body: JSON.stringify({mode: next})});
-    await loadGroups(true); scrollGroupBottom();
-    gToast(next === 'review'
-      ? '📝 剧本评审开：发要求串行互审汇总'
-      : '🎖 已切回指挥官派活');
-  }catch(e){ gToast('切换失败：' + e.message); }
-};
-$g('#grpCmdBtn').onclick = async () => {
-  const g = currentGroup(); if(!g) return;
-  if(g.mode === 'review'){ $g('#grpReviewBtn').click(); return; }
-  const next = g.commander === false;
-  try{
-    await api('/admin/api/groups/' + g.id + '/commander',
-      {method:'POST', body: JSON.stringify({enabled: next})});
-    await loadGroups(true); scrollGroupBottom();
-    gToast(next ? '🎖 领队指挥官已开：不用 @，先交领队拆派'
-                : '指挥官已关：不 @ 只沉淀');
-  }catch(e){ gToast('切换失败：' + e.message); }
-};
-$g('#grpDispatchBtn').onclick = () =>
-  dispatchSheet($g('#grpInput').value.trim());
-const grpPlusMenu = $g('#grpPlusMenu');
-$g('#grpPlusBtn').onclick = ev => {
-  ev.stopPropagation();
-  $g('#grpEmoji').classList.remove('show');
-  grpPlusMenu.classList.toggle('show');
-};
-grpPlusMenu.addEventListener('click', () =>
-  grpPlusMenu.classList.remove('show'));
-document.addEventListener('click', ev => {
-  if(!ev.target.closest('#grpPlusMenu,#grpPlusBtn'))
-    grpPlusMenu.classList.remove('show');
-});
-
-/* 输入 @ 自动弹成员面板: 按 @ 后文字筛选, 点选/回车插入并记 mention */
-let atState = null;
-let G_AT_PICKED = new Set(); /* 本次 @ 面板已选成员(多选) */
-let G_AT_SPANS = {}; /* wid -> 输入框中该 @片段 [start,end) */
-function atQuery(){
-  const inp = $g('#grpInput');
-  const pos = inp.selectionStart == null ? inp.value.length
-    : inp.selectionStart;
-  const m = inp.value.slice(0, pos).match(/@([^\s@]*)$/);
-  return m ? {start: pos - m[0].length, q: m[1]} : null;
-}
-function closeAt(){
-  atState = null;
-  G_AT_PICKED.clear();
-  G_AT_SPANS = {};
-  $g('#grpAtPanel').classList.remove('show');
-}
-function renderAt(){
-  const aq = atQuery(), g = currentGroup();
-  const panel = $g('#grpAtPanel');
-  if(!aq || !g){ closeAt(); return; }
-  const q = aq.q.toLowerCase();
-  let items = [{worker_id: '__all__', label: '所有人'}]
-    .concat(g.members || []);
-  items = items.filter(m => !q ||
-    m.label.toLowerCase().includes(q) ||
-    String(m.worker_id).toLowerCase().includes(q));
-  if(!items.length){ closeAt(); return; }
-  atState = {start: aq.start, items: items, idx: 0};
-  panel.innerHTML = items.map((m, i) => {
-    const picked = G_AT_PICKED.has(m.worker_id);
-    const cls = (i === 0 ? 'active' : '') + (picked ? ' picked' : '');
-    return '<button type="button" data-at="' + esc(m.worker_id) + '"' +
-      (cls ? ' class="' + cls.trim() + '"' : '') + '>@' + esc(m.label) +
-      '</button>';
-  }).join('');
-  panel.classList.add('show');
-  panel.querySelectorAll('[data-at]').forEach(b =>
-    b.onmousedown = ev => {
-      ev.preventDefault();
-      pickAt(b.getAttribute('data-at'));
-    });
-}
-function pickAt(wid){
-  if(!atState) return;
-  const g = currentGroup(), inp = $g('#grpInput');
-  let label, ids;
-  if(wid === '__all__'){
-    label = '所有人'; ids = g.member_ids || [];
-  }else{
-    const m = (g.members || []).find(x => x.worker_id === wid);
-    if(!m){ closeAt(); return; }
-    label = m.label; ids = [wid];
-  }
-  if(G_AT_PICKED.has(wid)){
-    /* 再次点选 = 取消: 删掉输入框里该 @片段, 移出 mention */
-    const sp = G_AT_SPANS[wid];
-    if(sp){
-      inp.value = inp.value.slice(0, sp.start) + inp.value.slice(sp.end);
-      const d = sp.end - sp.start;
-      Object.keys(G_AT_SPANS).forEach(k => {
-        if(G_AT_SPANS[k].start >= sp.end){
-          G_AT_SPANS[k].start -= d; G_AT_SPANS[k].end -= d;
-        }
-      });
-      if(atState.start >= sp.end) atState.start -= d;
-      else if(atState.start > sp.start) atState.start = sp.start;
-      inp.setSelectionRange(sp.start, sp.start);
-    }
-    G_AT_PICKED.delete(wid);
-    delete G_AT_SPANS[wid];
-    ids.forEach(id => G_MENTIONS.delete(id));
-  }else{
-    const pos = inp.selectionStart == null ? inp.value.length
-      : inp.selectionStart;
-    const ins = '@' + label + ' ';
-    inp.value = inp.value.slice(0, atState.start) + ins +
-      inp.value.slice(pos);
-    const start = atState.start, end = start + ins.length;
-    Object.keys(G_AT_SPANS).forEach(k => {
-      if(G_AT_SPANS[k].start >= atState.start){
-        G_AT_SPANS[k].start += ins.length;
-        G_AT_SPANS[k].end += ins.length;
-      }
-    });
-    G_AT_SPANS[wid] = {start:start, end:end};
-    atState.start = end;
-    ids.forEach(id => G_MENTIONS.add(id));
-    G_AT_PICKED.add(wid);
-    inp.setSelectionRange(end, end);
-  }
-  $g('#grpAtPanel').querySelectorAll('[data-at]').forEach(b =>
-    b.classList.toggle('picked',
-      G_AT_PICKED.has(b.getAttribute('data-at'))));
-  grpComposerSync(); inp.focus();
-}
-$g('#grpInput').addEventListener('input', renderAt);
-$g('#grpInput').addEventListener('input', grpComposerSync);
-document.addEventListener('click', ev => {
-  if(!ev.target.closest('#grpAtPanel,#grpInput')) closeAt();
-});
-grpPlusMenu.querySelectorAll('[data-gplus]').forEach(b =>
-  b.onclick = () => {
-    const kind = b.getAttribute('data-gplus');
-    const f = $g('#grpFile');
-    f.removeAttribute('capture');
-    if(kind === 'camera'){
-      f.accept = 'image/*'; f.setAttribute('capture', 'environment');
-    }else if(kind === 'photo') f.accept = 'image/*';
-    else if(kind === 'video') f.accept = 'video/*';
-    else f.removeAttribute('accept');
-    f.click();
-  });
-$g('#grpFile').onchange = async ev => {
-  for(const f of ev.target.files){
-    try{ await uploadGroupFile(f); }
-    catch(e){ gToast(e.message); }
-  }
-  ev.target.value = '';
-};
-const G_EMOJIS = ['😀','😄','😂','😊','😎','🤔','😅','😭','🥳','👍',
-'👏','🙏','💪','🔥','✨','🎉','❤️','💯','✅','❌','⚠️','📌','🚀','👀'];
-$g('#grpEmoji').innerHTML = G_EMOJIS.map(e =>
-  '<button type="button" data-gemoji="' + e + '">' + e +
-  '</button>').join('');
-$g('#grpEmojiBtn').onclick = () => {
-  grpPlusMenu.classList.remove('show');
-  $g('#grpEmoji').classList.toggle('show');
-};
-/* 群聊麦克风听写: 与私聊同口径。Chrome 先浏览器听写，Edge/无
-   SpeechRecognition 录音上传后台 whisper；只填输入框，不自动发送。 */
-let gRecog = null, gRecorder = null, gRecStream = null;
-let gRecogFallback = false;
-function grpMicState(state){
-  const b = $g('#grpMicBtn'), card = $g('#grpCard');
-  b.classList.toggle('rec', state === 'rec');
-  b.classList.toggle('busy', state === 'busy');
-  b.setAttribute('aria-label', state === 'rec' ? '听写中，再点结束'
-    : state === 'busy' ? '转写中' : '听写');
-  card.classList.toggle('dictating', state === 'rec' || state === 'busy');
-}
-function fillGroupDictation(txt){
-  if(!txt) return;
-  const t = $g('#grpInput');
-  t.value = (t.value ? t.value.replace(/\s+$/, '') : '') + txt;
-  grpComposerSync(); renderAt();
-}
-function startGroupRecorder(){
-  if(gRecorder){ gRecorder.stop(); return; }
-  if(!navigator.mediaDevices || !window.MediaRecorder){
-    gToast('当前浏览器不支持录音听写，请换 Chrome/Edge'); return;
-  }
-  gToast('正在请求麦克风权限…');
-  navigator.mediaDevices.getUserMedia({audio:true}).then(stream => {
-    gRecStream = stream;
-    const mime = ['audio/webm;codecs=opus','audio/webm',
-      'audio/mp4','audio/ogg'].find(m =>
-      MediaRecorder.isTypeSupported(m)) || '';
-    gRecorder = new MediaRecorder(stream,
-      mime ? {mimeType:mime} : undefined);
-    const chunks = [];
-    gRecorder.ondataavailable = ev => {
-      if(ev.data && ev.data.size) chunks.push(ev.data);
-    };
-    gRecorder.onstop = async () => {
-      const type = gRecorder.mimeType || 'audio/webm';
-      gRecorder = null;
-      if(gRecStream) gRecStream.getTracks().forEach(t => t.stop());
-      gRecStream = null;
-      const blob = new Blob(chunks, {type:type});
-      if(blob.size < 800){
-        grpMicState(''); gToast('录音太短，没听清'); return;
-      }
-      grpMicState('busy'); gToast('录音完成，正在转写…');
-      try{
-        const ext = type.includes('mp4') ? 'm4a'
-          : type.includes('ogg') ? 'ogg' : 'webm';
-        const fd = new FormData();
-        fd.append('file', blob, 'voice.' + ext);
-        const res = await fetch('/admin/api/chats/transcribe',
-          {method:'POST',
-           headers:{'Authorization':'Bearer ' + SESSION}, body:fd});
-        let data = {}; try{ data = await res.json(); }catch(e){}
-        if(res.status === 401){
-          localStorage.removeItem('musehub-admin-session');
-          location.replace('/?login=1'); return;
-        }
-        if(!res.ok || !data.ok)
-          throw new Error(data.detail || ('HTTP ' + res.status));
-        if(data.text){ fillGroupDictation(data.text); gToast('听写完成'); }
-        else gToast('没识别出内容，请再说一次');
-      }catch(e){ gToast('转写失败：' + e.message); }
-      grpMicState('');
-    };
-    gRecorder.start(); grpMicState('rec');
-    gToast('正在录音，再点麦克风结束并转写');
-  }).catch(e => {
-    grpMicState('');
-    gToast(e && e.name === 'NotAllowedError'
-      ? '麦克风权限被拒，请在浏览器站点设置里允许麦克风'
-      : '麦克风启动失败：' + (e.message || e.name || e));
-  });
-}
-function startGroupSR(SR){
-  gRecogFallback = false;
-  gRecog = new SR();
-  gRecog.lang = 'zh-CN'; gRecog.interimResults = true;
-  gRecog.continuous = false;
-  let got = false, base = $g('#grpInput').value;
-  const watchdog = setTimeout(() => {
-    if(!got && gRecog){
-      gRecogFallback = true;
-      try{ gRecog.abort(); }catch(e){}
-      gToast('浏览器听写无响应，改用录音转写');
-      setTimeout(() => {
-        if(gRecogFallback){ gRecogFallback = false; gRecog = null;
-          grpMicState(''); startGroupRecorder(); }
-      }, 600);
-    }
-  }, 8000);
-  gRecog.onstart = () => {
-    grpMicState('rec'); gToast('正在聆听，再点麦克风结束');
-  };
-  gRecog.onresult = ev => {
-    got = true;
-    let interim = '', final = '';
-    for(const r of ev.results){
-      if(r.isFinal) final += r[0].transcript;
-      else interim += r[0].transcript;
-    }
-    const t = $g('#grpInput');
-    t.value = base + final + interim;
-    if(final) base = t.value;
-    grpComposerSync(); renderAt();
-  };
-  gRecog.onerror = ev => {
-    clearTimeout(watchdog);
-    const code = ev.error || '';
-    if(['service-not-allowed','network','language-not-supported',
-        'audio-capture'].includes(code)){
-      gRecogFallback = true;
-      gToast('浏览器听写不可用，改用录音转写');
-      return;
-    }
-    gToast('听写失败：' + (SR_ERR[code] || code || '未知错误'));
-  };
-  gRecog.onend = () => {
-    clearTimeout(watchdog); gRecog = null; grpMicState('');
-    if(gRecogFallback){ gRecogFallback = false; startGroupRecorder(); }
-  };
-  try{ gRecog.start(); }catch(e){
-    clearTimeout(watchdog); gRecog = null; grpMicState('');
-    gToast('听写启动失败：' + e.message);
-  }
-}
-$g('#grpMicBtn').onclick = () => {
-  if(gRecog){ gRecog.stop(); return; }
-  if(gRecorder){ gRecorder.stop(); return; }
-  const SR = window.SpeechRecognition ||
-    window.webkitSpeechRecognition;
-  if(!SR || IS_EDGE) startGroupRecorder();
-  else startGroupSR(SR);
-};
-document.addEventListener('click', async ev => {
-  if(ev.target.closest('#grpSideClose')){ closeSide(false); return; }
-  const retryBtn = ev.target.closest('[data-session-retry]');
-  if(retryBtn){
-    const g = currentGroup(); if(!g) return;
-    retryBtn.disabled = true; retryBtn.textContent = '开通中…';
-    try{
-      await api('/admin/api/groups/' + g.id + '/sessions/' +
-        encodeURIComponent(
-          retryBtn.getAttribute('data-session-retry')) + '/retry',
-        {method:'POST', body:'{}'});
-      gToast('已重新开通专用旁聊');
-      await loadGroups(true);
-    }catch(e){ gToast(e.message); }
-    return;
-  }
-  if(ev.target.closest('[data-close]') ||
-     ev.target.id === 'grpModal') closeSheet();
-  const emoji = ev.target.closest('[data-gemoji]');
-  if(emoji){
-    $g('#grpInput').value += emoji.getAttribute('data-gemoji');
-    grpComposerSync(); $g('#grpInput').focus(); return;
-  }
-  const attDel = ev.target.closest('[data-att-del]');
-  if(attDel){
-    G_ATTACH.splice(Number(attDel.getAttribute('data-att-del')), 1);
-    renderAttach(); return;
-  }
-  const gdl = ev.target.closest('[data-gdownload]');
-  if(gdl){
-    ev.preventDefault(); ev.stopPropagation();
-    gdl.disabled = true;
-    try{ await window.mhDownload(
-        gdl.getAttribute('data-gdownload'),
-        gdl.getAttribute('data-gname') || '');
-      gToast('已开始下载');
-    }catch(e){ gToast(e.message || '下载失败'); }
-    gdl.disabled = false;
-    return;
-  }
-  if(ev.target.closest('#grpLbDl')){
-    const box = $g('#grpLightbox');
-    try{ await window.mhDownload(box.dataset.dlUrl,
-        box.dataset.dlName || '');
-      gToast('已开始下载');
-    }catch(e){ gToast(e.message || '下载失败'); }
-    return;
-  }
-  const glb = ev.target.closest('[data-glb-video]');
-  if(glb){
-    ev.preventDefault(); ev.stopPropagation();
-    const url = glb.getAttribute('data-glb-video');
-    try{ gOpenLightbox('video', await gStreamUrl(url), url,
-        glb.getAttribute('data-gname') || ''); }
-    catch(e){ gToast('视频加载失败，请刷新后再试'); }
-    return;
-  }
-  if(ev.target.id === 'grpLightbox'){
-    gCloseLightbox();
-    return;
-  }
-  const gopt = ev.target.closest('[data-gopt]');
-  if(gopt && !gopt.disabled){
-    const g = currentGroup(); if(!g) return;
-    const wrap = gopt.closest('.grp-options');
-    const buttons = wrap
-      ? [...wrap.querySelectorAll('[data-gopt]')] : [gopt];
-    buttons.forEach(b => {
-      b.disabled = true;
-      if(b === gopt) b.classList.add('picked');
-    });
-    try{
-      const d = await api('/admin/api/groups/' + g.id + '/send',
-        {method:'POST', body: JSON.stringify({
-          text: gopt.getAttribute('data-gopt'),
-          mentions: [], quote: '', attachments: []})});
-      await loadGroups(true); scrollGroupBottom();
-      if(d.commander)
-        gToast('🎖 指挥官已自动派活 ' +
-          d.mentions.length + ' 位');
-    }catch(e){
-      buttons.forEach(b => {
-        b.disabled = false;
-        b.classList.remove('picked');
-      });
-      gToast('发送失败：' + e.message);
-    }
-    return;
-  }
-  const resend = ev.target.closest('[data-gresend]');
-  if(resend){
-    const g = currentGroup();
-    resend.disabled = true;
-    try{
-      const d = await api('/admin/api/groups/' + g.id + '/resend',
-        {method:'POST', body: JSON.stringify({
-          message_id: resend.getAttribute('data-gresend')})});
-      gToast(d.detail || '已重发');
-      setTimeout(() => loadGroups(true), 4000);
-    }catch(e){ gToast(e.message); resend.disabled = false; }
-    return;
-  }
-  const file = ev.target.closest('[data-gfile]');
-  if(file){
-    ev.preventDefault();
-    const g = currentGroup();
-    const stored = file.getAttribute('data-gfile');
-    const rel = file.getAttribute('data-grel');
-    const wid = file.getAttribute('data-gwid');
-    const url = stored
-      ? '/admin/api/groups/' + g.id + '/file/' +
-        encodeURIComponent(stored)
-      : (rel && wid
-        ? '/admin/api/chats/' + encodeURIComponent(wid) +
-          '/file?name=' + encodeURIComponent(rel)
-        : '');
-    if(!url){ gToast('文件取不到'); return; }
-    try{ await window.mhDownload(url,
-        file.getAttribute('data-gname') || '');
-      gToast('已开始下载');
-    }catch(e){ gToast(e.message || '下载失败'); }
-    return;
-  }
-  const revAct = ev.target.closest('[data-review-action]');
-  if(revAct){
-    const gg = currentGroup(); if(!gg) return;
-    revAct.disabled = true;
-    try{
-      await api('/admin/api/groups/' + gg.id + '/review/action',
-        {method:'POST', body: JSON.stringify({
-          action: revAct.getAttribute('data-review-action')})});
-      await loadGroups(true); scrollGroupBottom();
-      gToast('📝 评审已停止');
-    }catch(e){ gToast(e.message); revAct.disabled = false; }
-    return;
-  }
-  const cmdAct = ev.target.closest('[data-cmd-action]');
-  if(cmdAct){
-    const gg = currentGroup(); if(!gg) return;
-    cmdAct.disabled = true;
-    try{
-      await api('/admin/api/groups/' + gg.id + '/commander/action',
-        {method:'POST', body: JSON.stringify({
-          action: cmdAct.getAttribute('data-cmd-action')})});
-      await loadGroups(true); scrollGroupBottom();
-      gToast('🎖 指挥官动作已执行');
-    }catch(e){ gToast(e.message); cmdAct.disabled = false; }
-    return;
-  }
-  const tog = ev.target.closest('[data-concl-toggle]');
-  const del = ev.target.closest('[data-concl-del]');
-  const dsp = ev.target.closest('[data-concl-dispatch]');
-  const g = currentGroup();
-  if(g && (tog || del || dsp)){
-    if(dsp){
-      const c = g.conclusions.find(x =>
-        x.id === dsp.getAttribute('data-concl-dispatch'));
-      dispatchSheet(c ? c.text : ''); return;
-    }
-    const cid = (tog || del).getAttribute(
-      tog ? 'data-concl-toggle' : 'data-concl-del');
-    const c = g.conclusions.find(x => x.id === cid);
-    await api('/admin/api/groups/' + g.id + '/conclusions',
-      {method:'POST', body: JSON.stringify(del
-        ? {id:cid, delete:true}
-        : {id:cid, status: c && c.status === 'done'
-            ? 'todo' : 'done'})});
-    await loadGroups(true); return;
-  }
-  if(ev.target.id === 'grpAddConcl'){
-    openSheet('<h3>添加结论</h3>' +
-      '<textarea id="sheetText" rows="3" placeholder="结论内容"></textarea>' +
-      '<div class="row"><button data-close>取消</button>' +
-      '<button class="primary" id="sheetConcl">添加</button></div>');
-    $g('#sheetConcl').onclick = async () => {
-      await api('/admin/api/groups/' + g.id + '/conclusions',
-        {method:'POST', body: JSON.stringify({
-          text: $g('#sheetText').value, status:'todo'})});
-      closeSheet(); await loadGroups(true);
-    };
-  }
-});
-/* 长按/右键消息: 引用/复制/转发私聊/沉淀结论/转派单 */
-function groupMenu(x, y, row){
-  const menu = $g('#grpMenu');
-  const text = row.getAttribute('data-text') || '';
-  const hasDl = row.querySelector('[data-gdownload],[data-gfile]');
-  menu.innerHTML =
-    '<button data-gm="quote">引用</button>' +
-    (hasDl ? '<button data-gm="download">下载</button>' : '') +
-    '<button data-gm="copy">复制</button>' +
-    '<button data-gm="forward">转发到私聊</button>' +
-    '<button data-gm="concl">沉淀为结论</button>' +
-    '<button data-gm="dispatch">转派单</button>';
-  menu.style.left = Math.min(x, innerWidth - 190) + 'px';
-  menu.style.top = Math.min(y, innerHeight - 260) + 'px';
-  menu.classList.add('show');
-  menu.querySelectorAll('[data-gm]').forEach(btn => {
-    btn.onclick = async () => {
-      menu.classList.remove('show');
-      const kind = btn.getAttribute('data-gm');
-      const g = currentGroup();
-      if(kind === 'download'){
-        const b = row.querySelector('[data-gdownload]');
-        const f = row.querySelector('[data-gfile]');
-        let url = b && b.getAttribute('data-gdownload');
-        let name = (b && b.getAttribute('data-gname')) ||
-          (f && f.getAttribute('data-gname')) || '';
-        if(!url && f){
-          const stored = f.getAttribute('data-gfile');
-          const rel = f.getAttribute('data-grel');
-          const wid = f.getAttribute('data-gwid');
-          url = stored ? '/admin/api/groups/' + g.id + '/file/' +
-              encodeURIComponent(stored)
-            : (rel && wid ? '/admin/api/chats/' +
-              encodeURIComponent(wid) + '/file?name=' +
-              encodeURIComponent(rel) : '');
-        }
-        if(url) window.mhDownload(url, name)
-          .then(() => gToast('已开始下载'))
-          .catch(e => gToast(e.message || '下载失败'));
-        else gToast('文件取不到');
-      }else if(kind === 'quote'){
-        G_QUOTE = text; renderQuote(); $g('#grpInput').focus();
-      }else if(kind === 'copy'){
-        navigator.clipboard.writeText(text)
-          .then(() => gToast('已复制'));
-      }else if(kind === 'concl'){
-        await api('/admin/api/groups/' + g.id + '/conclusions',
-          {method:'POST', body: JSON.stringify(
-            {text:text, status:'todo'})});
-        await loadGroups(true); gToast('已沉淀为待定结论');
-      }else if(kind === 'dispatch'){
-        dispatchSheet(text);
-      }else if(kind === 'forward'){
-        // 转发选指定旁聊 (owner 2026-12-18): 选成员后可选
-        // 主会话 (默认) / 项目旁聊 / 群聊专用旁聊, 与私聊
-        // 转发同口径; 旁聊列表取私聊摘要 side_chats。
-        openSheet('<h3>转发到私聊</h3>' +
-          '<div class="grp-sub">' + esc(text.slice(0,120)) + '</div>' +
-          '<div class="grp-sub">选成员，再选会话（默认主会话）</div>' +
-          '<div class="grp-pick">' + MEMBERS.map(m =>
-            '<label><input type="radio" name="fwdTo" value="' +
-            esc(m.worker_id) + '"> <span>' + esc(m.label) +
-            '</span></label>').join('') + '</div>' +
-          '<div id="fwdSessBox"></div>' +
-          '<div class="row"><button data-close>取消</button>' +
-          '<button class="primary" id="fwdOk">转发</button></div>');
-        let fwdSides = {};
-        const renderFwdSess = wid => {
-          const box = $g('#fwdSessBox');
-          if(!box) return;
-          const sides = (fwdSides[wid] || [])
-            .filter(s => s && s.session_id && !s.archived);
-          box.innerHTML =
-            '<div class="grp-sub">转发到会话</div>' +
-            '<div class="grp-pick grp-fwd-sess">' +
-            '<label><input type="radio" name="fwdSess" value="" ' +
-            'checked> <span>主会话（默认）</span></label>' +
-            sides.map(s => {
-              const t = s.title || s.official_title ||
-                s.session_id;
-              const tag = String(t).startsWith('群聊：')
-                ? '群聊专用'
-                : (String(t).startsWith('项目：')
-                  ? '项目旁聊' : '旁聊');
-              return '<label><input type="radio" name="fwdSess" ' +
-                'value="' + esc(s.session_id) + '"> <span>旁聊：' +
-                esc(t) + ' · ' + tag + '</span></label>';
-            }).join('') + '</div>' +
-            (sides.length ? '' :
-              '<div class="grp-sub">该成员暂无旁聊可选，' +
-              '将转发主会话。</div>');
-        };
-        api('/admin/api/chats').then(d => {
-          (d.workers || []).forEach(w => {
-            fwdSides[String(w.worker_id)] =
-              w.side_chats || [];
-          });
-          const sel = $g('#grpSheet').querySelector(
-            'input[name="fwdTo"]:checked');
-          if(sel) renderFwdSess(sel.value);
-        }).catch(() => {});
-        $g('#grpSheet').querySelectorAll(
-          'input[name="fwdTo"]').forEach(r => {
-          r.onchange = () => renderFwdSess(r.value);
-        });
-        $g('#fwdOk').onclick = async () => {
-          const sel = $g('#grpSheet').querySelector(
-            'input[name="fwdTo"]:checked');
-          if(!sel){ gToast('选一位成员'); return; }
-          const sess = $g('#grpSheet').querySelector(
-            'input[name="fwdSess"]:checked');
-          const body = {
-            message: '群聊转发：' + text,
-            idempotency_key: 'ui-gfwd-' + Date.now()
-              .toString(36) + '-' +
-              Math.random().toString(36).slice(2,10)};
-          if(sess && sess.value) body.session_id = sess.value;
-          try{
-            await api('/admin/api/chats/' +
-              encodeURIComponent(sel.value) + '/send',
-              {method:'POST', body: JSON.stringify(body)});
-            closeSheet();
-            gToast(sess && sess.value
-              ? '已转发到指定旁聊' : '已转发到私聊主会话');
-          }catch(e){ gToast('转发失败：' + e.message); }
-        };
-      }
-    };
-  });
-}
-document.addEventListener('contextmenu', ev => {
-  const row = ev.target.closest('.grp-row');
-  if(row){
-    ev.preventDefault();
-    groupMenu(ev.clientX, ev.clientY, row);
-  }
-});
-document.addEventListener('click', ev => {
-  if(!ev.target.closest('#grpMenu'))
-    $g('#grpMenu').classList.remove('show');
-});
-/* 键盘贴合 + 输入区置底 (与私聊 fitViewport 同口径)。 */
-function fitGroupViewport(){
-  const root = $g('#grpRoot');
-  if(root) root.style.height = '100%';
-}
-window.addEventListener('resize', fitGroupViewport);
-if(window.visualViewport){
-  window.visualViewport.addEventListener(
-    'resize', fitGroupViewport);
-  window.visualViewport.addEventListener(
-    'scroll', fitGroupViewport);
-}
-$g('#grpInput').addEventListener('focus', () => {
-  setTimeout(fitGroupViewport, 80);
-  setTimeout(fitGroupViewport, 320);
-});
-$g('#grpInput').addEventListener('blur', () => {
-  setTimeout(fitGroupViewport, 80);
-});
-fitGroupViewport();
-loadGroups(false).then(() => {
-  const q = new URLSearchParams(location.search);
-  if(q.get('group') && currentGroup() && window.openGroupChat)
-    openGroupChat(q.get('group'));
-}).catch(e => gToast('群聊加载失败：' + e.message));
-setInterval(() => {
-  if(document.hidden) return;
-  /* 贴底/锚点由 renderGroupChat 按 G_STICK 处理, PC 首屏
-     没点过群 (无 show-chat) 也要贴底; 无变化签名跳过
-     重渲染, 不再每 5 秒重建视频。 */
-  loadGroups(true).catch(() => {});
-}, 5000);
-/* 用户滚动意图: 上翻关贴底, 回到底开贴底 (同私聊)。 */
-(function(){
-  const box = $g('#grpMsgs');
-  if(!box) return;
-  box.addEventListener('wheel', ev => {
-    if(ev.deltaY < 0) G_STICK = false;
-  }, {passive:true});
-  let touchY = null;
-  box.addEventListener('touchstart', ev => {
-    touchY = ev.touches[0].clientY;
-  }, {passive:true});
-  box.addEventListener('touchmove', ev => {
-    if(touchY !== null && ev.touches[0].clientY > touchY + 6)
-      G_STICK = false;
-  }, {passive:true});
-  box.addEventListener('keydown', ev => {
-    if(['ArrowUp','PageUp','Home'].includes(ev.key))
-      G_STICK = false;
-  });
-  box.addEventListener('scroll', () => {
-    const movedUp = box.scrollTop < G_LAST_SCROLL - 4;
-    G_LAST_SCROLL = box.scrollTop;
-    if(Date.now() < G_SUPPRESS_UNTIL){
-      if(movedUp && gDistBottom(box) > 160) G_STICK = false;
-      updateGroupPill();
-      return;
-    }
-    const dist = gDistBottom(box);
-    if(dist < 80) G_STICK = true;
-    else if(dist > 160 && movedUp) G_STICK = false;
-    updateGroupPill();
-  }, {passive:true});
-  const pill = $g('#grpNewPill');
-  if(pill) pill.addEventListener('click', () => {
-    scrollGroupBottom();
-    const g = currentGroup();
-    if(g && g.unread){
-      g.unread = 0; if(window.syncNativeGroups) syncNativeGroups(GROUPS);
-      api('/admin/api/groups/' + g.id + '/mark-read',
-        {method:'POST', body:'{}'}).catch(() => {});
-    }
-  });
-})();
-
 """
 
+try:
+    from approval_cards import APPROVAL_CSS as _AP_CSS
+    from approval_cards import APPROVAL_JS as _AP_JS
+    CHATS_BODY += "<style>" + _AP_CSS + "</style>"
+    CHATS_JS += _AP_JS
+except Exception:  # noqa: BLE001 - 审批卡模块缺失不拖垮私聊页
+    pass

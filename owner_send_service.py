@@ -10,8 +10,8 @@
 Chromium profile; 账号只登记 id/label/profile, 不保存 cookie。
 绝不打印 cookie 值、绝不记录消息全文。
 """
-import contextvars
 import hashlib
+import hmac
 import json
 import logging
 import math
@@ -605,16 +605,16 @@ SEND_LOCK_TIMEOUT = 300.0
 SEND_DEADLINE = 300.0
 
 
-# 交付目录: 群聊文件与签名附件的落盘根 (compose 映射宿主机)。
+# 交付目录: 成员文件箱与签名附件的落盘根 (compose 映射宿主机)。
 DELIVERIES_DIR = os.environ.get("DELIVERIES_DIR", "/deliveries")
 
-# 文件落盘规矩 (owner 2026-12-18 19:29): 只留群聊的文件才落盘
-# 服务器; 私聊派单成果/技师交付/转发一律不落 服务器, 走项目旁聊附件
-# + 自动转发直传/对话交付。领队 fetch-attachment (下载附件落
-# 交付目录) 默认关闭, 接口直接 403 说明改走对话交付; 仅老板
-# 逐次指定时领队临时开启: 在 服务器 放标志文件
+# 文件落盘规矩 (owner 2026-12-18 19:29): 私聊派单成果/技师
+# 交付/转发不落 服务器, 走对话附件 + 自动转发直传/对话交付;
+# 互联派单文件走成员文件箱落交付目录。领队 fetch-attachment
+# (下载附件落交付目录) 默认关闭, 接口直接 403 说明改走对话
+# 交付; 仅老板逐次指定时领队临时开启: 在 服务器 放标志文件
 # /svcdata/allow-nas-upload (用完删) 或设环境变量
-# PMO_ALLOW_NAS_UPLOAD=1。群聊附件同步不受影响。
+# PMO_ALLOW_NAS_UPLOAD=1。成员文件箱不受影响。
 NAS_UPLOAD_FLAG_FILE = os.environ.get(
     "PMO_NAS_UPLOAD_FLAG_FILE", "/svcdata/allow-nas-upload")
 
@@ -1614,130 +1614,11 @@ except Exception as _e:  # noqa: BLE001
     log.warning("quota_service unavailable: %s", _e)
 
 
-_INTERNAL_SEND_CTX = contextvars.ContextVar(
-    "musehub_internal_send", default=False)
-
-
-def _find_group_chat(group_id=None, group_title=None):
-    """按群 id/群名找群聊 (群专用旁聊的唯一来源)。"""
-    path = (os.environ.get("MUSEHUB_GROUP_CHAT_FILE")
-            or os.environ.get("PMO_GROUP_CHAT_FILE")
-            or "/svcdata/group-chats.json")
-    try:
-        with open(path, encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception:  # noqa: BLE001
-        return None
-    groups = [g for g in (data.get("groups") or [])
-              if isinstance(g, dict) and not g.get("deleted")]
-    if group_id:
-        for g in groups:
-            if str(g.get("id") or "") == str(group_id):
-                return g
-        return None
-    if group_title:
-        hits = [g for g in groups
-                if str(g.get("title") or "") == str(group_title)]
-        return hits[-1] if hits else None
-    return None
-
-
-def _group_dedicated_session(worker, group_id=None,
-                             group_title=None, ensure=False):
-    """只复用群聊专用旁聊 (2026-12-20 老板定)。
-
-    文件直传通知落成员在该群的专用旁聊「群聊：群名」,
-    不再自动新建「项目：XXX」旁聊。ensure=True 时仅在
-    群专用旁聊尚不存在时建这一个并长期复用。"""
-    worker = str(worker or "")
-    g = _find_group_chat(group_id, group_title)
-    if not g or worker not in (g.get("member_ids") or []):
-        return None
-    sess = (g.get("sessions") or {}).get(worker) or {}
-    sid = sess.get("session_id")
-    if sid and not sess.get("archived"):
-        return {"group_id": g.get("id"),
-                "group_title": g.get("title"),
-                "session_id": sid,
-                "title": "群聊：" + str(g.get("title") or "群聊"),
-                "created": False}
-    if not ensure:
-        return None
-    hub = globals().get("_GROUP_CHAT") or {}
-    ensure_fn = hub.get("ensure_session") \
-        if isinstance(hub, dict) else None
-    if not callable(ensure_fn):
-        return None
-    sid = ensure_fn(g.get("id"), worker)
-    if not sid:
-        return None
-    return {"group_id": g.get("id"),
-            "group_title": g.get("title"),
-            "session_id": sid,
-            "title": "群聊：" + str(g.get("title") or "群聊"),
-            "created": True}
-
-
-def _group_commander_guard(worker, body):
-    """外部私聊派单硬门 (2026-12-20 老板统一口径)。
-
-    派活/进度/交付/验收统一走群聊指挥官; 外部 /send 带项目、
-    旁聊或 origin 时只许 mode=file_transfer 的文件直传通知,
-    且必须标明回哪个群确认。后台私聊/群聊内部发送走
-    _internal_send 上下文, 不受此门影响。
-    返回 (status, dict) 表示拦截, None 表示放行。"""
-    if _INTERNAL_SEND_CTX.get():
-        return None
-    body = body if isinstance(body, dict) else {}
-    mode = str(body.get("mode") or "").strip()
-    origin = body.get("origin") if isinstance(
-        body.get("origin"), dict) else {}
-    marked = bool(mode or body.get("project") or body.get("chat")
-                  or body.get("session_id") or origin)
-    if not marked:
-        return None
-    if mode != "file_transfer":
-        return 409, {"ok": False, "verified": False,
-                     "worker": str(worker),
-                     "error": "use_group_commander",
-                     "detail": "派活/进度/交付/验收统一走群聊指挥官；"
-                               "私聊只许文件直传，未发送"}
-    if str(origin.get("surface") or "") != "group" or not (
-            str(origin.get("chat_id") or "").strip()
-            or str(origin.get("label") or "").strip()):
-        return 409, {"ok": False, "verified": False,
-                     "worker": str(worker),
-                     "error": "group_confirmation_required",
-                     "detail": "私聊文件直传必须带群聊 origin，"
-                               "传完回群确认，未发送"}
-    # 只复用群聊专用旁聊: 文件通知 session 必须是该成员
-    # 在 origin 群的专用旁聊, 项目旁聊/主会话一律拦截,
-    # 不自动新建「项目：XXX」旁聊。
-    dedicated = _group_dedicated_session(
-        worker,
-        group_id=str(origin.get("chat_id") or "").strip() or None,
-        group_title=str(origin.get("label") or "").strip()
-        or None)
-    if not dedicated or str(body.get("session_id") or "") != \
-            str(dedicated.get("session_id") or ""):
-        return 409, {"ok": False, "verified": False,
-                     "worker": str(worker),
-                     "error": "group_session_required",
-                     "detail": "文件直传只复用群聊专用旁聊，"
-                               "先调 /group-session 取该群"
-                               "专用旁聊，不新建项目旁聊，未发送"}
-    return None
-
-
 def _internal_send(body):
-    """内部派单: 复用 /send handler 全逻辑 (幂等/回退)。
-    供群聊分发注入, 不经 HTTP。返回 (status, dict)。"""
+    """内部派单: 复用 /send handler 全逻辑 (幂等/回退),
+    不经 HTTP。返回 (status, dict)。"""
     import json as _json
-    token = _INTERNAL_SEND_CTX.set(True)
-    try:
-        resp = send(body, authorization="Bearer " + get_send_key())
-    finally:
-        _INTERNAL_SEND_CTX.reset(token)
+    resp = send(body, authorization="Bearer " + get_send_key())
     try:
         data = _json.loads(resp.body.decode("utf-8"))
     except Exception:  # noqa: BLE001
@@ -1889,143 +1770,386 @@ def _resolve_chat_file_token(token):
     return target, str(rec.get("filename") or parts[1])
 
 
-# 群目录成员令牌 (owner 2026-12-20): 每成员每群独立只读
-# 令牌, 服务端只存哈希; 明文只随该成员本群专用旁聊注入下发,
-# 不进群消息、不写日志。成员凭令牌经公网自动取本群目录清单/
-# 文件, 不再等领队协议直写。令牌绑成员+群, 移出群/删群即失效。
-_GROUP_FILE_TOKEN_FILE = os.environ.get(
-    "PMO_GROUP_FILE_TOKEN_FILE", "/svcdata/group-file-tokens.json")
-_GROUP_FILE_TOKEN_TTL_S = 7 * 24 * 3600
-_GROUP_FILE_TOKEN_MAX_PER_MEMBER_GROUP = 8
-_GROUP_FILE_TOKEN_LOCK = threading.Lock()
+# 成员文件箱 (owner 2026-12-22): 互联派单文件走 服务器, 不走
+# 附件确认。每位技师一个文件箱 deliveries/互联/<技师>/
+# inbox(素材)+outbox(交付); 令牌绑技师+读写范围, 7 天过期,
+# 服务端只存哈希, 明文只随互联派单消息下发, 不写日志。
+# 派单时现签现发, 过期重签。领队放素材/取交付走同一套口
+# 带 send key。
+_MEMBER_FILE_TOKEN_FILE = os.environ.get(
+    "PMO_MEMBER_FILE_TOKEN_FILE", "/svcdata/member-file-tokens.json")
+_MEMBER_FILE_TOKEN_TTL_S = 7 * 24 * 3600
+_MEMBER_FILE_TOKEN_MAX_PER_WORKER = 8
+_MEMBER_FILE_MAX_BYTES = _env_int(
+    "PMO_MEMBER_FILE_MAX_BYTES", 500 * 1024 * 1024, minimum=1)
+_MEMBER_FILE_TOKEN_LOCK = threading.Lock()
+_MEMBER_FILE_SHA_CACHE = {}
 
 
-def _group_file_tokens():
+def _member_file_tokens():
     try:
-        with open(_GROUP_FILE_TOKEN_FILE, encoding="utf-8") as f:
+        with open(_MEMBER_FILE_TOKEN_FILE, encoding="utf-8") as f:
             data = json.load(f)
         return data if isinstance(data, dict) else {}
     except Exception:
         return {}
 
 
-def _save_group_file_tokens(data):
-    _atomic_write_token_json(_GROUP_FILE_TOKEN_FILE, data)
+def _save_member_file_tokens(data):
+    _atomic_write_token_json(_MEMBER_FILE_TOKEN_FILE, data)
 
 
-def _find_live_group(group_id):
-    try:
-        import group_chat as _gc
-        return _gc._find(_gc._load(), str(group_id or ""))
-    except Exception:
+def _member_file_box_dir(worker_id, box):
+    """技师文件箱目录; box 只认 inbox/outbox, 目录名用成员
+    label 清洗后落盘, 不吃请求输入。未知成员返回 None。"""
+    if box not in ("inbox", "outbox"):
         return None
-
-
-def _issue_group_file_access(group_id, worker_id):
-    """给群成员签发只读群目录令牌; 非群成员/无公网地址不签。"""
-    gid = str(group_id or "").strip()
     wid = str(worker_id or "").strip()
-    public_url = str(effective_access().get("url") or "").rstrip("/")
-    group = _find_live_group(gid)
-    if not public_url or not group or wid not in (
-            group.get("member_ids") or []):
+    cfg = get_member_config(wid)
+    if not cfg or cfg.get("is_leader"):
         return None
-    token = "gft_" + secrets.token_urlsafe(32)
+    label = re.sub(r"[/\\]", "_", str(cfg.get("label") or wid)).strip()
+    if label in ("", ".", ".."):
+        label = wid
+    dup = [w for w, c in get_workers().items()
+           if w != wid and re.sub(
+               r"[/\\]", "_", str(c.get("label") or w)).strip() == label]
+    if dup:
+        label = f"{label}-{wid}"
+    return os.path.join(DELIVERIES_DIR, "互联", label, box)
+
+
+def _issue_member_file_access(worker_id):
+    """给技师签发本人文件箱读写令牌; 未知成员/无公网不签。"""
+    wid = str(worker_id or "").strip()
+    cfg = get_member_config(wid)
+    public_url = str(effective_access().get("url") or "").rstrip("/")
+    if not public_url or not cfg or cfg.get("is_leader"):
+        return None
+    token = "mft_" + secrets.token_urlsafe(32)
     digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
     now = time.time()
-    with _GROUP_FILE_TOKEN_LOCK:
-        data = {k: v for k, v in _group_file_tokens().items()
+    with _MEMBER_FILE_TOKEN_LOCK:
+        data = {k: v for k, v in _member_file_tokens().items()
                 if isinstance(v, dict)
                 and float(v.get("expires_at") or 0) > now}
         same = [(k, v) for k, v in data.items()
-                if str(v.get("group_id") or "") == gid
-                and str(v.get("worker_id") or "") == wid]
+                if str(v.get("worker_id") or "") == wid]
         same.sort(key=lambda kv: float(
             kv[1].get("created_at") or 0), reverse=True)
         for old_digest, _rec in same[
-                _GROUP_FILE_TOKEN_MAX_PER_MEMBER_GROUP - 1:]:
+                _MEMBER_FILE_TOKEN_MAX_PER_WORKER - 1:]:
             data.pop(old_digest, None)
         data[digest] = {
-            "group_id": gid, "worker_id": wid,
+            "worker_id": wid, "scope": "readwrite",
             "created_at": now,
-            "expires_at": now + _GROUP_FILE_TOKEN_TTL_S}
-        _save_group_file_tokens(data)
-    base = public_url + "/group-files/" + quote(gid, safe="")
-    return {"manifest_url": base, "token": token,
-            "expires_at": now + _GROUP_FILE_TOKEN_TTL_S,
-            "group_id": gid, "worker_id": wid}
+            "expires_at": now + _MEMBER_FILE_TOKEN_TTL_S}
+        _save_member_file_tokens(data)
+    base = public_url + "/member-files/" + quote(wid, safe="")
+    return {"manifest_url": base, "upload_url": base + "/upload",
+            "token": token,
+            "expires_at": now + _MEMBER_FILE_TOKEN_TTL_S,
+            "worker_id": wid, "label": cfg.get("label") or wid}
 
 
-def _check_group_file_token(authorization, group_id):
-    """校验群目录令牌并确认成员仍在群内; 返回成员 id。"""
+def _revoke_member_file_tokens(worker_id):
+    """撤销某技师全部文件箱令牌; 日志只记成员 id 与条数。"""
+    wid = str(worker_id or "").strip()
+    with _MEMBER_FILE_TOKEN_LOCK:
+        data = _member_file_tokens()
+        doomed = [k for k, v in data.items()
+                  if isinstance(v, dict)
+                  and str(v.get("worker_id") or "") == wid]
+        for k in doomed:
+            data.pop(k, None)
+        if doomed:
+            _save_member_file_tokens(data)
+    if doomed:
+        log.info("revoked %d member file tokens for %s",
+                 len(doomed), wid)
+    return len(doomed)
+
+
+def _check_member_file_access(authorization, worker_id):
+    """文件箱鉴权: send key (领队) 或本人令牌 (技师)。
+    返回 (kind, digest); 令牌只能开自己的箱。"""
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(status_code=401,
                             detail="missing bearer token")
     token = authorization[7:].strip()
-    if not re.fullmatch(r"gft_[A-Za-z0-9_-]{32,96}", token):
+    send_key = get_send_key()
+    if send_key and secrets.compare_digest(
+            token.encode("utf-8"), send_key.encode("utf-8")):
+        return "send_key", None
+    if not re.fullmatch(r"mft_[A-Za-z0-9_-]{32,96}", token):
         raise HTTPException(status_code=401,
-                            detail="bad group file token")
+                            detail="bad member file token")
     digest = hashlib.sha256(token.encode("utf-8")).hexdigest()
-    with _GROUP_FILE_TOKEN_LOCK:
-        rec = _group_file_tokens().get(digest)
+    with _MEMBER_FILE_TOKEN_LOCK:
+        rec = _member_file_tokens().get(digest)
     if not isinstance(rec, dict) \
             or float(rec.get("expires_at") or 0) <= time.time() \
-            or str(rec.get("group_id") or "") != str(group_id or ""):
+            or str(rec.get("worker_id") or "") != str(worker_id or ""):
         raise HTTPException(status_code=401,
-                            detail="bad group file token")
-    wid = str(rec.get("worker_id") or "")
-    group = _find_live_group(group_id)
-    if not group or wid not in (group.get("member_ids") or []):
+                            detail="bad member file token")
+    cfg = get_member_config(worker_id)
+    if not cfg or cfg.get("is_leader"):
         raise HTTPException(status_code=403,
-                            detail="group file token revoked")
-    return wid, group, digest
+                            detail="member file token revoked")
+    return "token", digest
 
 
-def _record_group_file_use(digest, byte_count=0):
-    with _GROUP_FILE_TOKEN_LOCK:
-        data = _group_file_tokens()
+# 签名 URL (owner 2026-12-22): 带 Authorization 令牌头的
+# 取传请求在技师侧逐请求弹审批卡且无一直允许; 改签名 URL
+# (无令牌头) 试普通联网卡。签名绑技师+操作+箱+文件名+过期
+# (+可选上传 SHA), HMAC 密钥由服务端 send key 派生 (或
+# PMO_MEMBER_FILE_SIGNING_KEY 覆盖), 不落盘、不进聊天/日志;
+# 旧令牌头方式保留兼容。签名 URL 本身即凭证, 只随互联派单
+# 发给本人, 过期自动失效。
+_MEMBER_FILE_SIGNED_TTL_S = 7 * 24 * 3600
+
+
+def _member_file_signing_key():
+    raw = os.environ.get("PMO_MEMBER_FILE_SIGNING_KEY") or ""
+    if raw:
+        return hashlib.sha256(
+            ("musehub-member-file-signing-v1:" + raw)
+            .encode("utf-8")).digest()
+    send_key = get_send_key()
+    if not send_key:
+        return None
+    return hashlib.sha256(
+        ("musehub-member-file-signing-v1:" + send_key)
+        .encode("utf-8")).digest()
+
+
+def _member_file_signature(worker_id, op, box, filename, exp,
+                           sha256=""):
+    key = _member_file_signing_key()
+    if not key:
+        return None
+    canonical = "\n".join([
+        "v1", str(worker_id), op, box, filename, str(int(exp)),
+        str(sha256 or "").lower()])
+    return hmac.new(key, canonical.encode("utf-8"),
+                    hashlib.sha256).hexdigest()
+
+
+def _verify_member_file_signature(worker_id, op, box, filename,
+                                  exp_raw, sig, sha256=""):
+    """校验签名 URL 参数; 过期/篡改/串文件一律 False。"""
+    try:
+        exp = int(str(exp_raw or ""))
+    except ValueError:
+        return False
+    if exp <= time.time() or not re.fullmatch(
+            r"[0-9a-f]{64}", str(sig or "")):
+        return False
+    cfg = get_member_config(worker_id)
+    if not cfg or cfg.get("is_leader"):
+        return False
+    expect = _member_file_signature(
+        worker_id, op, box, filename, exp, sha256)
+    return bool(expect) and secrets.compare_digest(expect, sig)
+
+
+def _issue_member_file_signed_urls(worker_id, download_filename="",
+                                   upload_filename="",
+                                   upload_sha256="",
+                                   ttl_seconds=None):
+    """给技师签下载 inbox 指定文件 / 上传 outbox 指定文件名的
+    签名 URL; 未知成员/无公网/文件名不合法返回 None。"""
+    wid = str(worker_id or "").strip()
+    cfg = get_member_config(wid)
+    public_url = str(effective_access().get("url") or "").rstrip("/")
+    if not public_url or not cfg or cfg.get("is_leader"):
+        return None
+    try:
+        ttl = int(ttl_seconds) if ttl_seconds else \
+            _MEMBER_FILE_SIGNED_TTL_S
+    except (TypeError, ValueError):
+        return None
+    ttl = max(60, min(ttl, _MEMBER_FILE_SIGNED_TTL_S))
+    exp = int(time.time()) + ttl
+    out = {"worker_id": wid, "label": cfg.get("label") or wid,
+           "expires_at": exp}
+    base = public_url + "/member-files/" + quote(wid, safe="")
+    if download_filename:
+        name = _safe_filename(str(download_filename))
+        if not name or name.startswith(".") \
+                or name.endswith(".part"):
+            return None
+        sig = _member_file_signature(wid, "download", "inbox",
+                                     name, exp)
+        if not sig:
+            return None
+        out["download_url"] = (
+            base + "/inbox/" + quote(name, safe="")
+            + f"?exp={exp}&sig={sig}")
+        out["download_filename"] = name
+    if upload_filename:
+        name = _safe_filename(str(upload_filename))
+        if not name or name.startswith(".") \
+                or name.endswith(".part"):
+            return None
+        sha = str(upload_sha256 or "").strip().lower()
+        if sha and not re.fullmatch(r"[0-9a-f]{64}", sha):
+            return None
+        sig = _member_file_signature(wid, "upload", "outbox",
+                                     name, exp, sha)
+        if not sig:
+            return None
+        out["upload_url"] = (
+            base + "/upload?filename=" + quote(name, safe="")
+            + f"&exp={exp}&sig={sig}"
+            + (f"&sha256={sha}" if sha else ""))
+        out["upload_filename"] = name
+        if sha:
+            out["upload_sha256"] = sha
+    if "download_url" not in out and "upload_url" not in out:
+        return None
+    return out
+
+
+# 分片续传 (owner 2026-12-22): 公网上传链路慢且抖, 整文件
+# 传一半撞超时就全废。分片走同一上传口 POST
+# /member-files/<技师>/upload?action=chunk|status|complete,
+# 鉴权同整文件 (签名 URL 绑技师+文件名+过期[+SHA] / 本人
+# 令牌 / 领队 send key), 不新增公网路径。分片暂存
+# <箱>/.chunks/<会话键>/, 会话键绑技师+箱+文件名+整文件
+# SHA+总字节; status 查已收分片断点续传, complete 合并核
+# 字节+SHA 后原子落盘、同名不覆盖; 暂存 7 天过期清理。
+_MEMBER_FILE_CHUNK_MIN = 64 * 1024
+_MEMBER_FILE_CHUNK_MAX = 1024 * 1024
+_MEMBER_FILE_CHUNK_TTL_S = 7 * 24 * 3600
+_MEMBER_FILE_CHUNK_LOCK = threading.Lock()
+
+
+def _member_chunk_session_dir(base, worker_id, box, filename,
+                              sha256, total_size):
+    key = hashlib.sha256("\n".join([
+        str(worker_id), box, filename, sha256,
+        str(total_size)]).encode("utf-8")).hexdigest()[:32]
+    return os.path.join(base, ".chunks", key)
+
+
+def _member_chunk_sweep(base):
+    """清掉本箱过期分片暂存 (meta mtime 超 TTL); 顺手清
+    空 .chunks。只动 .chunks 下的会话目录。"""
+    root = os.path.join(base, ".chunks")
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return
+    now = time.time()
+    for name in names:
+        path = os.path.join(root, name)
+        if not re.fullmatch(r"[0-9a-f]{32}", name) \
+                or not os.path.isdir(path) or os.path.islink(path):
+            continue
+        try:
+            mtime = os.path.getmtime(os.path.join(path, "meta.json"))
+        except OSError:
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                continue
+        if now - mtime > _MEMBER_FILE_CHUNK_TTL_S:
+            shutil.rmtree(path, ignore_errors=True)
+    try:
+        os.rmdir(root)
+    except OSError:
+        pass
+
+
+def _member_chunk_params(request, signed_sha):
+    """解析/校验分片参数; 不合法抛 400。整文件 SHA 必填,
+    签名绑了 SHA 时必须一致。"""
+    q = request.query_params
+    # 整文件 SHA 走 file_sha256, 不占用签名绑定的 sha256 参数,
+    # 没绑 SHA 的现行签名 URL 也能直接分片传。
+    sha = str(q.get("file_sha256") or "").strip().lower() \
+        or signed_sha
+    if not re.fullmatch(r"[0-9a-f]{64}", sha):
+        raise HTTPException(status_code=400,
+                            detail="chunk upload needs sha256")
+    if signed_sha and not secrets.compare_digest(sha, signed_sha):
+        raise HTTPException(status_code=400,
+                            detail="sha256 mismatch")
+    try:
+        total_size = int(q.get("total_size") or "")
+        chunk_size = int(q.get("chunk_size") or "")
+        total_chunks = int(q.get("total_chunks") or "")
+    except ValueError:
+        raise HTTPException(status_code=400,
+                            detail="bad chunk params")
+    if total_size < 0 or total_size > _MEMBER_FILE_MAX_BYTES \
+            or not (_MEMBER_FILE_CHUNK_MIN <= chunk_size
+                    <= _MEMBER_FILE_CHUNK_MAX) \
+            or total_chunks != max(
+                1, -(-total_size // chunk_size)):
+        raise HTTPException(status_code=400,
+                            detail="bad chunk params")
+    return sha, total_size, chunk_size, total_chunks
+
+
+def _member_chunk_received(session_dir, total_chunks):
+    got = []
+    for i in range(total_chunks):
+        if os.path.isfile(os.path.join(
+                session_dir, f"{i:06d}.part")):
+            got.append(i)
+    return got
+
+
+def _notify_member_file_landed(worker_id, box, filename, size,
+                               sha256=""):
+    """落箱通知 (2026-12-22 删群聊后): outbox 上传完成只记
+    日志, 不再扫群唤醒领队; 领队靠互联回报+查文件箱核对。"""
+    if box != "outbox":
+        return
+    log.info("member file landed worker=%s box=%s file=%s "
+             "size=%s sha256=%s", worker_id, box, filename,
+             size, sha256)
+
+
+def _record_member_file_use(digest, byte_count=0, upload=False):
+    if not digest:
+        return
+    with _MEMBER_FILE_TOKEN_LOCK:
+        data = _member_file_tokens()
         rec = data.get(digest)
         if not isinstance(rec, dict):
             return
         rec["last_used_at"] = time.time()
         rec["uses"] = int(rec.get("uses") or 0) + 1
-        if byte_count:
+        if byte_count and upload:
+            rec["upload_bytes"] = int(
+                rec.get("upload_bytes") or 0) + int(byte_count)
+            rec["uploads"] = int(rec.get("uploads") or 0) + 1
+        elif byte_count:
             rec["download_bytes"] = int(
                 rec.get("download_bytes") or 0) + int(byte_count)
             rec["downloads"] = int(rec.get("downloads") or 0) + 1
         data[digest] = rec
-        _save_group_file_tokens(data)
+        _save_member_file_tokens(data)
 
 
-def _revoke_group_file_tokens(group_id):
-    """撤销某群全部群目录令牌 (删群/移出成员时由 group_chat 经
-    ctx revoke_group_file_tokens_fn 调用): 只删该群哈希记录,
-    日志只记群 id 与条数, 绝不记 token/哈希。返回删除条数。"""
-    gid = str(group_id or "").strip()
-    if not gid:
-        return 0
-    with _GROUP_FILE_TOKEN_LOCK:
-        data = _group_file_tokens()
-        doomed = [k for k, v in data.items()
-                  if isinstance(v, dict)
-                  and str(v.get("group_id") or "") == gid]
-        for k in doomed:
-            data.pop(k, None)
-        if doomed:
-            _save_group_file_tokens(data)
-    if doomed:
-        log.info("revoked %d group file tokens for group %s",
-                 len(doomed), gid)
-    return len(doomed)
-
-
-def _group_file_base(group_id):
-    # 群目录用群聊名 (同名加后缀), 不用群 ID; 旧 ID 目录
-    # 由 group_chat 迁移合并后取新落点。
-    import group_chat as _gc
-    return os.path.join(
-        DELIVERIES_DIR, "群聊",
-        _gc.group_file_dir_name(group_id, DELIVERIES_DIR))
+def _file_sha256_cached(target):
+    st = os.stat(target)
+    key = (target, st.st_size, st.st_mtime_ns)
+    sha = _MEMBER_FILE_SHA_CACHE.get(key)
+    if sha:
+        return sha
+    h = hashlib.sha256()
+    with open(target, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    sha = h.hexdigest()
+    if len(_MEMBER_FILE_SHA_CACHE) > 512:
+        _MEMBER_FILE_SHA_CACHE.clear()
+    _MEMBER_FILE_SHA_CACHE[key] = sha
+    return sha
 
 
 def _member_dispatch(worker_id, message, session_id=None,
@@ -2395,8 +2519,10 @@ class _HardeningMiddleware:
 # 不泄露内网路由存在与否。
 PUBLIC_ROUTES = {
     ("POST", "/send"),
-    ("POST", "/group-session"),
-    ("POST", "/group-file-token"),
+    ("POST", "/member-file-token"),
+    ("POST", "/member-file-token/revoke"),
+    ("POST", "/member-file-signed-url"),
+    ("POST", "/member-file-copy"),
     ("POST", "/project-chat"),
     ("POST", "/fetch-attachment"),
     ("GET", "/fetch-attachment-status"),
@@ -2404,9 +2530,10 @@ PUBLIC_ROUTES = {
     ("GET", "/health"),
 }
 _PUBLIC_CHAT_FILE_ROUTE = ("GET", "/chat-file/{token}")
-_PUBLIC_GROUP_FILE_ROUTES = {
-    ("GET", "/group-files/{group_id}"),
-    ("GET", "/group-files/{group_id}/{stored_name}"),
+_PUBLIC_MEMBER_FILE_ROUTES = {
+    ("GET", "/member-files/{worker_id}"),
+    ("GET", "/member-files/{worker_id}/{box}/{stored_name}"),
+    ("POST", "/member-files/{worker_id}/upload"),
 }
 _HEX = set(b"0123456789abcdefABCDEF")
 
@@ -2437,10 +2564,12 @@ def _public_request_allowed(method, raw, path):
             r"/chat-file/[A-Za-z0-9_-]{32,96}", path):
         return raw == path.encode("ascii")
     if method == "GET" and re.fullmatch(
-            r"/group-files/[A-Za-z0-9._-]{1,80}"
-            r"(?:/[^/]{1,240})?", path):
-        # 文件名可为百分号编码中文; 穿目录编码已在上方统一拒绝。
-        return raw.startswith(b"/group-files/")
+            r"/member-files/[A-Za-z0-9._-]{1,80}"
+            r"(?:/(?:inbox|outbox)/[^/]{1,240})?", path):
+        return raw.startswith(b"/member-files/")
+    if method == "POST" and re.fullmatch(
+            r"/member-files/[A-Za-z0-9._-]{1,80}/upload", path):
+        return raw == path.encode("ascii")
     return False
 
 
@@ -2546,7 +2675,7 @@ def _safe_filename(name):
 @app.get("/")
 def root():
     return {"service": "pmo-owner-dispatch", "version": "2.4",
-            "endpoints": ["/send", "/group-session",
+            "endpoints": ["/send",
                           "/config/workers", "/config/test-proxy",
                           "/proto/session",
                           "/proto/archive", "/proto/rename",
@@ -2556,8 +2685,8 @@ def root():
                           "/quota/warning", "/fetch-attachment",
                           "/fetch-attachment-status", "/tts",
                           "/chat-file/{token}",
-                          "/group-files/{group_id}",
-                          "/group-files/{group_id}/{stored_name}",
+                          "/member-files/{worker_id}",
+                          "/member-files/{worker_id}/{box}/{stored_name}",
                           "/health", "/admin"]}
 
 
@@ -2661,90 +2790,448 @@ def chat_file_by_token(token: str):
                  "X-Content-Type-Options": "nosniff"})
 
 
-@app.get("/group-files/{group_id}")
-def group_files_manifest(
-        group_id: str,
+@app.get("/member-files/{worker_id}")
+def member_files_manifest(
+        worker_id: str,
         authorization: str | None = Header(default=None)):
-    """群成员凭本人本群令牌自动取群目录清单 (只读)。"""
-    wid, group, digest = _check_group_file_token(
-        authorization, group_id)
-    _record_group_file_use(digest)
-    base = os.path.realpath(_group_file_base(group_id))
-    meta = {}
-    for msg in group.get("messages") or []:
-        for att in msg.get("attachments") or []:
-            if not isinstance(att, dict):
+    """技师凭本人令牌 (或领队 send key) 取文件箱清单。"""
+    _kind, digest = _check_member_file_access(
+        authorization, worker_id)
+    _record_member_file_use(digest)
+    cfg = get_member_config(worker_id) or {}
+    boxes = {}
+    for box in ("inbox", "outbox"):
+        base = _member_file_box_dir(worker_id, box)
+        files = []
+        try:
+            names = sorted(os.listdir(base)) if base else []
+        except OSError:
+            names = []
+        real_base = os.path.realpath(base) if base else ""
+        for stored in names:
+            if stored.startswith(".") or stored.endswith(".part"):
                 continue
-            stored = os.path.basename(
-                str(att.get("stored_name") or ""))
-            if stored:
-                meta[stored] = att
-    files = []
-    try:
-        names = sorted(os.listdir(base))
-    except OSError:
-        names = []
-    for stored in names:
-        if stored.startswith(".") or stored.endswith(".part"):
-            continue
-        target = os.path.realpath(os.path.join(base, stored))
-        if os.path.commonpath([base, target]) != base \
-                or not os.path.isfile(target) \
-                or os.path.islink(target):
-            continue
-        att = meta.get(stored) or {}
-        item = {
-            "name": str(att.get("name") or stored),
-            "stored_name": stored,
-            "size": os.path.getsize(target),
-            "download_path": (
-                "/group-files/" + quote(str(group_id), safe="")
-                + "/" + quote(stored, safe="")),
-        }
-        if att.get("sha256"):
-            item["sha256"] = str(att["sha256"]).lower()
-        if att.get("worker_id"):
-            item["worker_id"] = str(att["worker_id"])
-        files.append(item)
-    group_dir = os.path.basename(base)
-    return {"ok": True, "group_id": str(group_id),
-            "group_title": group.get("title") or "",
-            "group_dir": group_dir,
-            "nas_rel_path": f"群聊/{group_dir}",
-            "worker_id": wid, "files": files}
+            target = os.path.realpath(os.path.join(base, stored))
+            if os.path.commonpath([real_base, target]) != real_base \
+                    or not os.path.isfile(target) \
+                    or os.path.islink(target):
+                continue
+            files.append({
+                "name": stored,
+                "box": box,
+                "size": os.path.getsize(target),
+                "sha256": _file_sha256_cached(target),
+                "download_path": (
+                    "/member-files/" + quote(str(worker_id), safe="")
+                    + "/" + box + "/" + quote(stored, safe="")),
+            })
+        boxes[box] = files
+    return {"ok": True, "worker_id": str(worker_id),
+            "label": cfg.get("label") or str(worker_id),
+            "boxes": boxes}
 
 
-@app.get("/group-files/{group_id}/{stored_name}")
-def group_file_download(
-        group_id: str, stored_name: str,
+@app.get("/member-files/{worker_id}/{box}/{stored_name}")
+def member_file_download(
+        worker_id: str, box: str, stored_name: str,
+        request: Request,
         authorization: str | None = Header(default=None)):
-    """群成员凭本人本群令牌下载群目录文件 (支持 Range)。"""
-    _wid, group, digest = _check_group_file_token(
-        authorization, group_id)
+    """技师凭本人令牌或签名 URL 下载自己文件箱文件 (Range)。"""
+    if authorization:
+        _kind, digest = _check_member_file_access(
+            authorization, worker_id)
+    elif _verify_member_file_signature(
+            worker_id, "download", box, stored_name,
+            request.query_params.get("exp"),
+            request.query_params.get("sig")):
+        digest = None
+    else:
+        raise HTTPException(status_code=401,
+                            detail="bad member file signature")
     stored = os.path.basename(str(stored_name or ""))
-    if not stored or stored != stored_name \
+    base = _member_file_box_dir(worker_id, box)
+    if not base or not stored or stored != stored_name \
             or stored.startswith(".") or stored.endswith(".part"):
         raise HTTPException(status_code=404, detail="file not found")
-    base = os.path.realpath(_group_file_base(group_id))
+    real_base = os.path.realpath(base)
     target = os.path.realpath(os.path.join(base, stored))
-    if os.path.commonpath([base, target]) != base \
+    if os.path.commonpath([real_base, target]) != real_base \
             or not os.path.isfile(target) or os.path.islink(target):
         raise HTTPException(status_code=404, detail="file not found")
-    filename = stored
-    for msg in reversed(group.get("messages") or []):
-        for att in msg.get("attachments") or []:
-            if isinstance(att, dict) and os.path.basename(
-                    str(att.get("stored_name") or "")) == stored:
-                filename = str(att.get("name") or stored)
-                break
-        else:
-            continue
-        break
-    _record_group_file_use(digest, os.path.getsize(target))
+    _record_member_file_use(digest, os.path.getsize(target))
     return FileResponse(
-        target, filename=os.path.basename(filename),
+        target, filename=stored,
         headers={"Cache-Control": "private, no-store",
                  "X-Content-Type-Options": "nosniff"})
+
+
+async def _member_chunk_upload(worker_id, request, action, kind,
+                               digest, box, filename, base,
+                               target, signed_sha):
+    """分片续传三动作 (同一上传口, 鉴权已在调用方完成):
+    chunk 收一片 (原始字节流, index 走 query, 重传同片覆盖),
+    status 查已收分片, complete 合并核字节+SHA 落盘。"""
+    sha, total_size, chunk_size, total_chunks = \
+        _member_chunk_params(request, signed_sha)
+    session = _member_chunk_session_dir(
+        base, worker_id, box, filename, sha, total_size)
+    with _MEMBER_FILE_CHUNK_LOCK:
+        _member_chunk_sweep(base)
+    exists = os.path.lexists(target)
+    if action == "status":
+        received = _member_chunk_received(session, total_chunks)
+        return {"ok": True, "worker_id": str(worker_id),
+                "box": box, "name": filename, "exists": exists,
+                "total_size": total_size,
+                "total_chunks": total_chunks,
+                "received": received,
+                "missing": [i for i in range(total_chunks)
+                            if i not in set(received)]}
+    if exists:
+        raise HTTPException(status_code=409,
+                            detail="file already exists")
+    if action == "chunk":
+        try:
+            index = int(request.query_params.get("index") or "")
+        except ValueError:
+            raise HTTPException(status_code=400,
+                                detail="bad chunk index")
+        if not 0 <= index < total_chunks:
+            raise HTTPException(status_code=400,
+                                detail="bad chunk index")
+        expect_len = min(chunk_size,
+                         total_size - index * chunk_size) \
+            if total_size else 0
+        os.makedirs(session, exist_ok=True)
+        tmp = os.path.join(
+            session, f".{index:06d}.{uuid.uuid4().hex}.tmp")
+        size = 0
+        try:
+            with open(tmp, "wb") as f:
+                async for chunk in request.stream():
+                    if not chunk:
+                        continue
+                    size += len(chunk)
+                    if size > _MEMBER_FILE_CHUNK_MAX:
+                        raise HTTPException(
+                            status_code=413,
+                            detail="chunk too large")
+                    f.write(chunk)
+            if size != expect_len:
+                raise HTTPException(
+                    status_code=400,
+                    detail="chunk size mismatch")
+            with _MEMBER_FILE_CHUNK_LOCK:
+                os.replace(tmp, os.path.join(
+                    session, f"{index:06d}.part"))
+                with open(os.path.join(session, "meta.json"),
+                          "w", encoding="utf-8") as f:
+                    json.dump({"worker_id": str(worker_id),
+                               "box": box, "name": filename,
+                               "sha256": sha,
+                               "total_size": total_size,
+                               "chunk_size": chunk_size,
+                               "total_chunks": total_chunks,
+                               "updated_at": time.time()}, f)
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        received = _member_chunk_received(session, total_chunks)
+        return {"ok": True, "worker_id": str(worker_id),
+                "box": box, "name": filename, "index": index,
+                "received_count": len(received),
+                "total_chunks": total_chunks}
+    # complete: 分片齐才合并, 核字节+SHA, 同名不覆盖
+    received = _member_chunk_received(session, total_chunks)
+    if len(received) != total_chunks:
+        raise HTTPException(
+            status_code=409,
+            detail=f"chunks missing: {total_chunks - len(received)}")
+    part = os.path.join(
+        base, f".{filename}.{uuid.uuid4().hex}.part")
+    h = hashlib.sha256()
+    size = 0
+    try:
+        with open(part, "wb") as out:
+            for i in range(total_chunks):
+                with open(os.path.join(
+                        session, f"{i:06d}.part"), "rb") as f:
+                    for chunk in iter(
+                            lambda: f.read(1024 * 1024), b""):
+                        size += len(chunk)
+                        h.update(chunk)
+                        out.write(chunk)
+        if size != total_size or not secrets.compare_digest(
+                h.hexdigest(), sha):
+            raise HTTPException(status_code=400,
+                                detail="sha256 mismatch")
+        try:
+            os.link(part, target)
+        except FileExistsError:
+            raise HTTPException(status_code=409,
+                                detail="file already exists")
+    finally:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+    with _MEMBER_FILE_CHUNK_LOCK:
+        shutil.rmtree(session, ignore_errors=True)
+        try:
+            os.rmdir(os.path.join(base, ".chunks"))
+        except OSError:
+            pass
+    _record_member_file_use(digest, size, upload=True)
+    _notify_member_file_landed(worker_id, box, filename, size, sha)
+    return {"ok": True, "worker_id": str(worker_id), "box": box,
+            "name": filename, "size": size, "sha256": sha,
+            "chunks": total_chunks}
+
+
+@app.post("/member-files/{worker_id}/upload")
+async def member_file_upload(
+        worker_id: str, request: Request,
+        authorization: str | None = Header(default=None)):
+    """技师凭本人令牌或签名 URL 上传交付到 outbox; 领队
+    send key 上传素材到 inbox (?box=inbox)。原始字节流,
+    filename 走 query, 可选 X-File-Sha256 头 (签名 URL 可绑
+    sha256 参数) 核对; 流式落 .part, 核字节+SHA 后原子
+    改名, 同名不覆盖, 上限 500MB。分片续传加
+    ?action=chunk|status|complete (见 _member_chunk_upload),
+    鉴权与整文件相同, 旧整文件方式保留兼容。"""
+    signed_sha = ""
+    if authorization:
+        kind, digest = _check_member_file_access(
+            authorization, worker_id)
+    else:
+        filename_q = _safe_filename(
+            str(request.query_params.get("filename") or ""))
+        signed_sha = str(request.query_params.get(
+            "sha256") or "").strip().lower()
+        if not filename_q or not _verify_member_file_signature(
+                worker_id, "upload", "outbox", filename_q,
+                request.query_params.get("exp"),
+                request.query_params.get("sig"), signed_sha):
+            raise HTTPException(
+                status_code=401,
+                detail="bad member file signature")
+        kind, digest = "signed", None
+    box = str(request.query_params.get("box") or "").strip()
+    if kind in ("token", "signed"):
+        if box and box != "outbox":
+            raise HTTPException(
+                status_code=403,
+                detail="member token can only upload to outbox")
+        box = "outbox"
+    elif box not in ("inbox", "outbox"):
+        box = "inbox"
+    filename = _safe_filename(
+        str(request.query_params.get("filename") or ""))
+    if not filename or filename.startswith(".") \
+            or filename.endswith(".part"):
+        raise HTTPException(status_code=400,
+                            detail="bad filename")
+    declared = request.headers.get("content-length")
+    try:
+        declared = int(declared) if declared else None
+    except ValueError:
+        declared = None
+    if declared is not None and declared > _MEMBER_FILE_MAX_BYTES:
+        raise HTTPException(status_code=413,
+                            detail="file too large")
+    expect_sha = str(request.headers.get(
+        "x-file-sha256") or "").strip().lower() or signed_sha
+    if expect_sha and not re.fullmatch(r"[0-9a-f]{64}", expect_sha):
+        raise HTTPException(status_code=400,
+                            detail="bad x-file-sha256")
+    base = _member_file_box_dir(worker_id, box)
+    if not base:
+        raise HTTPException(status_code=404, detail="unknown worker")
+    os.makedirs(base, exist_ok=True)
+    target = os.path.join(base, filename)
+    action = str(request.query_params.get("action") or "").strip()
+    if action in ("chunk", "status", "complete"):
+        return await _member_chunk_upload(
+            worker_id, request, action, kind, digest, box,
+            filename, base, target, signed_sha)
+    if action:
+        raise HTTPException(status_code=400, detail="bad action")
+    if os.path.lexists(target):
+        raise HTTPException(status_code=409,
+                            detail="file already exists")
+    part = os.path.join(
+        base, f".{filename}.{uuid.uuid4().hex}.part")
+    h = hashlib.sha256()
+    size = 0
+    try:
+        with open(part, "wb") as f:
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                size += len(chunk)
+                if size > _MEMBER_FILE_MAX_BYTES:
+                    raise HTTPException(
+                        status_code=413, detail="file too large")
+                h.update(chunk)
+                f.write(chunk)
+        sha = h.hexdigest()
+        if expect_sha and not secrets.compare_digest(
+                sha, expect_sha):
+            raise HTTPException(status_code=400,
+                                detail="sha256 mismatch")
+        try:
+            os.link(part, target)
+        except FileExistsError:
+            raise HTTPException(status_code=409,
+                                detail="file already exists")
+    finally:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+    _record_member_file_use(digest, size, upload=True)
+    _notify_member_file_landed(worker_id, box, filename, size, sha)
+    return {"ok": True, "worker_id": str(worker_id), "box": box,
+            "name": filename, "size": size, "sha256": sha}
+
+
+@app.post("/member-file-token")
+def member_file_token(body: dict,
+                      authorization: str | None = Header(default=None)):
+    """领队为技师签发本人文件箱令牌 (派单时现签现发)。
+
+    明文只回领队本次请求, 领队只经互联消息下发给本人,
+    不得贴群里; 服务端只存哈希。"""
+    _check_auth(authorization)
+    worker = str(body.get("worker") or "").strip()
+    if worker not in get_workers():
+        raise HTTPException(status_code=400, detail="unknown worker")
+    access = _issue_member_file_access(worker)
+    if not access:
+        return JSONResponse(
+            {"ok": False, "error": "member_file_token_unavailable",
+             "detail": "成员不存在或公网地址未配置"},
+            status_code=409)
+    return {"ok": True, **access}
+
+
+@app.post("/member-file-token/revoke")
+def member_file_token_revoke(
+        body: dict,
+        authorization: str | None = Header(default=None)):
+    """领队撤销某技师全部文件箱令牌。"""
+    _check_auth(authorization)
+    worker = str(body.get("worker") or "").strip()
+    if worker not in get_workers():
+        raise HTTPException(status_code=400, detail="unknown worker")
+    return {"ok": True, "worker_id": worker,
+            "revoked": _revoke_member_file_tokens(worker)}
+
+
+@app.post("/member-file-signed-url")
+def member_file_signed_url(
+        body: dict,
+        authorization: str | None = Header(default=None)):
+    """领队为技师签下载/上传签名 URL (派单时现签现发)。
+
+    body: {worker, download_filename?, upload_filename?,
+    upload_sha256?, ttl_seconds?}。URL 本身即凭证, 只回领队
+    本次请求, 领队只经互联消息下发给本人, 不得贴群里。"""
+    _check_auth(authorization)
+    worker = str(body.get("worker") or "").strip()
+    if worker not in get_workers():
+        raise HTTPException(status_code=400, detail="unknown worker")
+    access = _issue_member_file_signed_urls(
+        worker,
+        download_filename=body.get("download_filename") or "",
+        upload_filename=body.get("upload_filename") or "",
+        upload_sha256=body.get("upload_sha256") or "",
+        ttl_seconds=body.get("ttl_seconds"))
+    if not access:
+        return JSONResponse(
+            {"ok": False, "error": "member_file_signed_url_unavailable",
+             "detail": "成员不存在、公网地址未配置或文件名不合法"},
+            status_code=409)
+    return {"ok": True, **access}
+
+
+@app.post("/member-file-copy")
+def member_file_copy(body: dict,
+                     authorization: str | None = Header(default=None)):
+    """箱间复制 (2026-12-22): 领队 send key 把某技师
+    outbox 文件服务端本地复制到另一技师 inbox, 省一次
+    慢速下载+上传。核字节/SHA, 同名不覆盖 (409)。
+    body: {from_worker, filename, to_worker,
+    to_filename?, from_box?=outbox, to_box?=inbox}。"""
+    _check_auth(authorization)
+    started = time.time()
+    from_worker = str(body.get("from_worker") or "").strip()
+    to_worker = str(body.get("to_worker") or "").strip()
+    from_box = str(body.get("from_box") or "outbox").strip()
+    to_box = str(body.get("to_box") or "inbox").strip()
+    filename = _safe_filename(str(body.get("filename") or ""))
+    to_filename = _safe_filename(
+        str(body.get("to_filename") or filename or ""))
+    if from_worker not in get_workers() \
+            or to_worker not in get_workers():
+        raise HTTPException(status_code=400, detail="unknown worker")
+    if from_box not in ("inbox", "outbox") \
+            or to_box not in ("inbox", "outbox") \
+            or not filename or filename.startswith(".") \
+            or filename.endswith(".part") \
+            or not to_filename or to_filename.startswith(".") \
+            or to_filename.endswith(".part"):
+        raise HTTPException(status_code=400, detail="bad copy params")
+    src_base = _member_file_box_dir(from_worker, from_box)
+    dst_base = _member_file_box_dir(to_worker, to_box)
+    if not src_base or not dst_base:
+        raise HTTPException(status_code=404, detail="unknown worker")
+    src = os.path.join(src_base, filename)
+    real_src_base = os.path.realpath(src_base)
+    real_src = os.path.realpath(src)
+    if os.path.commonpath([real_src_base, real_src]) != real_src_base \
+            or not os.path.isfile(real_src) \
+            or os.path.islink(src):
+        raise HTTPException(status_code=404, detail="file not found")
+    os.makedirs(dst_base, exist_ok=True)
+    dst = os.path.join(dst_base, to_filename)
+    if os.path.lexists(dst):
+        raise HTTPException(status_code=409,
+                            detail="file already exists")
+    src_size = os.path.getsize(real_src)
+    src_sha = _file_sha256_cached(real_src)
+    part = os.path.join(
+        dst_base, f".{to_filename}.{uuid.uuid4().hex}.part")
+    h = hashlib.sha256()
+    size = 0
+    try:
+        with open(real_src, "rb") as fin, open(part, "wb") as fout:
+            for chunk in iter(lambda: fin.read(1024 * 1024), b""):
+                size += len(chunk)
+                h.update(chunk)
+                fout.write(chunk)
+        sha = h.hexdigest()
+        if size != src_size or not secrets.compare_digest(
+                sha, src_sha):
+            raise HTTPException(status_code=500,
+                                detail="copy verify failed")
+        try:
+            os.link(part, dst)
+        except FileExistsError:
+            raise HTTPException(status_code=409,
+                                detail="file already exists")
+    finally:
+        try:
+            os.remove(part)
+        except OSError:
+            pass
+    return {"ok": True, "from_worker": from_worker,
+            "from_box": from_box, "to_worker": to_worker,
+            "to_box": to_box, "name": to_filename,
+            "size": size, "sha256": sha,
+            "elapsed_ms": int((time.time() - started) * 1000)}
 
 
 def _public_worker(wid, cfg, tests=None):
@@ -3003,9 +3490,6 @@ def send(body: dict, authorization: str | None = Header(default=None)):
     if not isinstance(message, str) or not message.strip():
         raise HTTPException(status_code=400, detail="message must be non-empty text")
     message = message.strip()
-    guard = _group_commander_guard(worker, body)
-    if guard:
-        return JSONResponse(guard[1], status_code=guard[0])
     if len(message) > MAX_MESSAGE_LEN:
         raise HTTPException(
             status_code=400,
@@ -3085,167 +3569,17 @@ def proto_session(body: dict,
         proxy=(leader_proxy() if worker=="leader" else effective_proxy(cfg)), title=body.get("title"), enabled=True)
 
 
-@app.post("/group-session")
-def group_session(body: dict,
-                  authorization: str | None = Header(default=None)):
-    """取成员在某群的群聊专用旁聊 (owner 2026-12-20)。
-
-    文件直传通知只复用「群聊：群名」专用旁聊, 不再自动
-    新建「项目：XXX」旁聊。专用旁聊尚不存在时只建这一个
-    并长期复用 (入群时本已自动开通)。send key 鉴权。"""
-    _check_auth(authorization)
-    worker = str(body.get("worker", "")).strip()
-    if worker not in get_workers() and worker != "leader":
-        raise HTTPException(status_code=400,
-                            detail="unknown worker")
-    group_id = str(body.get("group_id") or "").strip() or None
-    group_title = str(body.get("group_title")
-                      or body.get("group") or "").strip() or None
-    if not group_id and not group_title:
-        raise HTTPException(status_code=400,
-                            detail="group_id or group_title required")
-    out = _group_dedicated_session(
-        worker, group_id=group_id, group_title=group_title,
-        ensure=True)
-    if not out:
-        return JSONResponse(
-            {"ok": False, "worker": worker,
-             "error": "group_session_unavailable",
-             "detail": "群聊专用旁聊未就绪（成员不在群或"
-                       "开通失败），未新建项目旁聊"},
-            status_code=409)
-    return {"ok": True, "worker": worker, **out}
-
-
-@app.post("/group-file-token")
-def group_file_token(body: dict,
-                     authorization: str | None = Header(default=None)):
-    """领队为群成员签发本人本群只读目录令牌。
-
-    明文只回领队本次请求, 领队须只经该成员群专用旁聊下发,
-    不得贴群里; 服务端只存哈希。"""
-    _check_auth(authorization)
-    worker = str(body.get("worker") or "").strip()
-    group_id = str(body.get("group_id") or "").strip()
-    if worker not in get_workers() and worker != "leader":
-        raise HTTPException(status_code=400, detail="unknown worker")
-    access = _issue_group_file_access(group_id, worker)
-    if not access:
-        return JSONResponse(
-            {"ok": False, "error": "group_file_token_unavailable",
-             "detail": "成员不在群、群不存在或公网地址未配置"},
-            status_code=409)
-    return {"ok": True, **access}
-
-
-@app.post("/group-file-sync")
-def group_file_sync(body: dict,
-                    authorization: str | None = Header(default=None)):
-    """群附件协议直写成员工作区 (内网, send key 鉴权)。
-
-    只直写二进制并核大小/哈希; 成员常规取文件改走本人本群
-    只读令牌公网自动取, 本口保留作领队回退直写。
-    """
-    _check_auth(authorization)
-    worker = str(body.get("worker") or "").strip()
-    if worker not in get_workers() and worker != "leader":
-        raise HTTPException(status_code=400, detail="unknown worker")
-    names = [str(x) for x in body.get("names") or []][:20]
-    if not names:
-        raise HTTPException(status_code=400, detail="names required")
-    import group_chat as _gc
-    groups = _gc._load().get("groups") or []
-    gid = str(body.get("group_id") or "")
-    title = str(body.get("group_title") or "")
-    g = next((x for x in groups
-              if (gid and x.get("id") == gid)
-              or (title and x.get("title") == title)), None)
-    if not g or worker not in (g.get("member_ids") or []):
-        raise HTTPException(status_code=404,
-                            detail="group/member not found")
-    atts = {}
-    for m in g.get("messages") or []:
-        for a in m.get("attachments") or []:
-            if a.get("name") in names:
-                atts[a["name"]] = a
-    base = _group_file_base(g["id"])
-    os.makedirs(base, exist_ok=True)
-    results = []
-    for name in names:
-        att = atts.get(name)
-        if not att:
-            results.append({"name": name, "ok": False,
-                            "detail": "群里无此附件"})
-            continue
-        stored = os.path.basename(str(att.get("stored_name") or ""))
-        dest = os.path.join(base, stored)
-        legacy = os.path.join(DELIVERIES_DIR, "群聊", stored)
-        src = dest if os.path.isfile(dest) else legacy
-        if not stored or not os.path.isfile(src):
-            # 服务器 本体缺失时回源成员工作区取字节
-            data = None
-            if _proto_sidecar and att.get("worker_id") and \
-                    str(att.get("rel_path") or "").startswith("workspace/"):
-                src_wid = str(att["worker_id"])
-                cfg = get_member_config(src_wid) or {}
-                data = _proto_sidecar.download_member_file(
-                    src_wid, att["rel_path"],
-                    fetch_cookies=lambda w: MANAGER.fetch_cookies(w),
-                    proxy=(leader_proxy() if src_wid == "leader"
-                           else effective_proxy(cfg)),
-                    enabled=True, timeout=300,
-                    expected_size=att.get("size"))
-            if not data:
-                results.append({"name": name, "ok": False,
-                                "detail": "文件本体取不到"})
-                continue
-            with open(dest + ".part", "wb") as fh:
-                fh.write(data)
-            os.replace(dest + ".part", dest)
-            os.chmod(dest, 0o600)
-            src = dest
-        elif src == legacy:
-            import shutil as _sh
-            _sh.copyfile(legacy, dest)
-            os.chmod(dest, 0o600)
-            src = dest
-        with open(src, "rb") as fh:
-            data = fh.read()
-        if att.get("size") and len(data) != int(att["size"]):
-            results.append({"name": name, "ok": False,
-                            "detail": "群文件截断，未直传"})
-            continue
-        digest = hashlib.sha256(data).hexdigest()
-        cfg = get_member_config(worker) or {}
-        out = _proto_sidecar.write_member_file(
-            worker, "workspace/user/files/" + name, data,
-            fetch_cookies=lambda w: MANAGER.fetch_cookies(w),
-            proxy=(leader_proxy() if worker == "leader"
-                   else effective_proxy(cfg)), enabled=True)
-        ok = bool(out.get("ok") and out.get("size") == len(data)
-                  and out.get("sha256") == digest)
-        results.append({"name": name, "ok": ok,
-                        "size": len(data), "sha256": digest,
-                        "rel_path": "workspace/user/files/" + name,
-                        "detail": out.get("detail") or ""})
-    return {"ok": all(r["ok"] for r in results),
-            "group_id": g["id"], "worker": worker,
-            "results": results}
-
-
 @app.post("/project-chat")
 def project_chat(body: dict,
                  authorization: str | None = Header(default=None)):
     """旧项目旁聊口已停用 (owner 2026-12-20)。
 
-    不再自动新建「项目：XXX」旁聊; 文件直传改调
-    /group-session 只复用群聊专用旁聊。保留本口明确报错,
-    防旧脚本悄悄建新旁聊。"""
+    不再自动新建「项目：XXX」旁聊; 文件走成员文件箱。
+    保留本口明确报错, 防旧脚本悄悄建新旁聊。"""
     _check_auth(authorization)
     return JSONResponse(
-        {"ok": False, "error": "use_group_session",
-         "detail": "不再新建项目旁聊；文件直传调 "
-                   "/group-session 只复用群聊专用旁聊"},
+        {"ok": False, "error": "project_chat_disabled",
+         "detail": "不再新建项目旁聊；文件走成员文件箱"},
         status_code=409)
 
 
@@ -3562,7 +3896,7 @@ def fetch_attachment(body: dict,
     expect_sha256?}。失败返回 fallback=dialogue, 改走对话交付。
     send key 鉴权。"""
     _check_auth(authorization)
-    _require_nas_upload_allowed()  # 只留群聊文件落 服务器 (2026-12-18)
+    _require_nas_upload_allowed()  # 私聊附件不落 服务器 (2026-12-18)
     worker = str(body.get("worker", "")).strip()
     if worker not in get_workers():
         raise HTTPException(status_code=400,
@@ -3678,7 +4012,7 @@ for _route in list(app.routes):
     if ((_path == _PUBLIC_CHAT_FILE_ROUTE[1]
          and _PUBLIC_CHAT_FILE_ROUTE[0] in _methods)) or any(
                 (m, _path) in PUBLIC_ROUTES
-                or (m, _path) in _PUBLIC_GROUP_FILE_ROUTES
+                or (m, _path) in _PUBLIC_MEMBER_FILE_ROUTES
                 for m in _methods):
         public_app.router.routes.append(_route)
 public_app.add_middleware(_HardeningMiddleware)

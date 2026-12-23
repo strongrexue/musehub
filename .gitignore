@@ -32,7 +32,7 @@ replies-state.json
 proxy-test-state.json
 quota-snapshots.json
 private-chat-log.json
-group-chat.json
+member-file-tokens.json
 chat-prefs.json
 chat-read.json
 five-files-versions.json

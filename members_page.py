@@ -502,7 +502,7 @@ function openAddMember(){
     '<option value="leader">领队账号</option></select></label>' +
     '<label>岗位/职责（可选）<input id="addDuty" placeholder="例如 写作、设计、开发（留空以后再分）" autocomplete="off"></label>' +
     '<label>独立代理（可选）<input id="addProxy" placeholder="留空 = 直连；填了登录/验证/派单/协议同出口" autocomplete="off"></label>' +
-    '<p class="sub">点「打开云端登录窗」后在 服务器 浏览器里登录 muse.ai，登上自动保存验证。成员登录后直接进私聊/群聊/协议，额度/头像/历史/未读/五件套/能力/原生定时/记忆/作品/邮箱全功能，对话直传；设为领队即生效。登录前预检出口，不通不开窗。</p>' +
+    '<p class="sub">点「打开云端登录窗」后在 服务器 浏览器里登录 muse.ai，登上自动保存验证。成员登录后直接进私聊/协议，额度/头像/历史/未读/五件套/能力/原生定时/记忆/作品/邮箱全功能，对话直传；设为领队即生效。登录前预检出口，不通不开窗。</p>' +
     '<div class="result" id="addResult"></div>',
     [{text:'打开云端登录窗', kind:'primary', onClick: async btn => {
       const label = $('#addLabel').value.trim();

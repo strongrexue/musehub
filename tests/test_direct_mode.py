@@ -39,9 +39,8 @@ for k, v in {
     "PMO_PROXY_TEST_FILE": os.path.join(TMP, "proxy-test.json"),
     "PMO_REPORTS_STATE_FILE": os.path.join(TMP, "reports-state.json"),
     "PMO_REPLIES_STATE_FILE": os.path.join(TMP, "replies-state.json"),
-    "MUSEHUB_GROUP_CHAT_FILE": os.path.join(TMP, "group-chats.json"),
-    "PMO_GROUP_FILE_TOKEN_FILE": os.path.join(
-        TMP, "group-file-tokens.json"),
+    "PMO_MEMBER_FILE_TOKEN_FILE": os.path.join(
+        TMP, "member-file-tokens.json"),
 }.items():
     os.environ[k] = v
 with open(os.environ["PMO_SEND_KEY_FILE"], "w") as f:
@@ -94,7 +93,7 @@ svc.MANAGER.wake_account = lambda wid: {"ok": True, "wake_ok": True}
 
 # 反向代理 模拟: 只为现行白名单路径建带路径子规则, 其余默认关闭
 PROXY_RULES = {
-    ("POST", "/send"), ("POST", "/group-session"),
+    ("POST", "/send"),
     ("POST", "/project-chat"),
     ("POST", "/fetch-attachment"), ("GET", "/fetch-attachment-status"),
     ("POST", "/tts"), ("GET", "/health"),
@@ -232,134 +231,307 @@ class DirectModeTest(unittest.TestCase):
         r3 = public.post("/send", headers=h, json=dict(body, message="other"))
         self.assertEqual(r3.status_code, 409)
 
-    def test_private_dispatch_unified_to_group_commander(self):
+    def test_private_dispatch_no_group_guard(self):
+        # 删群聊后 /send 私聊派活不再被群守卫拦 (2026-12-22)
         h = bearer(SEND_KEY)
-        # 项目私聊派活拦截, 不发送
         r = public.post("/send", headers=h, json={
             "worker": "1", "message": "做视频", "project": "短剧",
-            "session_id": "s1",
-            "origin": {"surface": "group", "label": "短剧项目"}})
-        self.assertEqual(r.status_code, 409, r.text)
-        self.assertEqual(r.json()["error"], "use_group_commander")
-        self.assertEqual(SENT, [])
-        # 文件直传缺群确认拦截
-        r = public.post("/send", headers=h, json={
-            "worker": "1", "message": "文件 a.mp4 123字节",
-            "mode": "file_transfer", "project": "短剧",
-            "session_id": "s1",
             "origin": {"surface": "main"}})
-        self.assertEqual(r.status_code, 409, r.text)
-        self.assertEqual(r.json()["error"],
-                         "group_confirmation_required")
-        # 只复用群聊专用旁聊: 无 session / 项目旁聊 session
-        # 都拦截, 不自动新建「项目：XXX」旁聊
-        with open(os.environ["MUSEHUB_GROUP_CHAT_FILE"], "w") as f:
-            json.dump({"groups": [{
-                "id": "g1", "title": "短剧项目",
-                "member_ids": ["leader", "1", "88"],
-                "sessions": {"1": {
-                    "session_id": "group-dedicated-1",
-                    "title": "群聊：短剧项目",
-                    "status": "ready", "archived": False}},
-                "messages": []}]}, f)
-        for sid in (None, "project-side-chat-1"):
-            body = {
-                "worker": "1",
-                "message": "文件 a.mp4 123字节，核对后回群确认",
-                "mode": "file_transfer", "project": "短剧",
-                "origin": {"surface": "group",
-                           "label": "短剧项目"}}
-            if sid:
-                body["session_id"] = sid
-            r = public.post("/send", headers=h, json=body)
-            self.assertEqual(r.status_code, 409, r.text)
-            self.assertEqual(r.json()["error"],
-                             "group_session_required")
-        self.assertEqual(SENT, [])
-        # /group-session 只回已有群专用旁聊, 不新建项目旁聊
-        r = public.post("/group-session", headers=h, json={
-            "worker": "1", "group_title": "短剧项目"})
         self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual(r.json()["session_id"],
-                         "group-dedicated-1")
-        self.assertEqual(r.json()["title"], "群聊：短剧项目")
-        self.assertFalse(r.json()["created"])
+        self.assertEqual(len(SENT), 1)
+        # 群路由已删: 公网白名单外 404
+        for method, path in (("POST", "/group-session"),
+                             ("POST", "/group-file-token"),
+                             ("POST", "/group-file-sync"),
+                             ("GET", "/group-files/g1")):
+            r = public.request(method, path, headers=h, json={})
+            self.assertEqual(r.status_code, 404, (method, path))
         # 旧 /project-chat 明确停用, 不再建项目旁聊
         r = public.post("/project-chat", headers=h, json={
             "worker": "1", "project": "短剧"})
         self.assertEqual(r.status_code, 409, r.text)
-        self.assertEqual(r.json()["error"], "use_group_session")
-        # 文件直传带群专用旁聊 session 放行
-        r = public.post("/send", headers=h, json={
-            "worker": "1", "message": "文件 a.mp4 123字节，核对后回群确认",
-            "mode": "file_transfer", "project": "短剧",
-            "session_id": "group-dedicated-1",
-            "origin": {"surface": "group", "label": "短剧项目"}})
-        # 本地无 muse_cli 时旁聊协议 502, 但守卫已放行且
-        # session 是群专用旁聊, 不是项目旁聊
-        self.assertIn(r.status_code, (200, 502), r.text)
-        self.assertEqual(r.json().get("session_id"),
-                         "group-dedicated-1")
-        # 88暂停已解除: 无群专用旁聊 session 时与他人一样
-        # 被 session 守卫拦 (409), 不再 403 暂停
-        r = public.post("/send", headers=h, json={
-            "worker": "88", "message": "文件 a.mp4",
-            "mode": "file_transfer", "project": "短剧",
-            "origin": {"surface": "group", "label": "短剧项目"}})
-        self.assertNotEqual(r.status_code, 403, r.text)
+        self.assertEqual(r.json()["error"],
+                         "project_chat_disabled")
 
-    def test_group_file_token_manifest_download_and_isolation(self):
-        group_dir = os.path.join(DELIVERIES, "群聊", "g1")
-        os.makedirs(group_dir, exist_ok=True)
-        payload = b"group-file-payload" * 1024
-        with open(os.path.join(group_dir, "stored-a.bin"), "wb") as f:
-            f.write(payload)
-        with open(os.environ["MUSEHUB_GROUP_CHAT_FILE"], "w") as f:
-            json.dump({"groups": [
-                {"id": "g1", "title": "短剧项目",
-                 "member_ids": ["leader", "1"],
-                 "sessions": {}, "messages": [{
-                     "attachments": [{
-                         "name": "素材.bin",
-                         "stored_name": "stored-a.bin",
-                         "size": len(payload),
-                         "worker_id": "1"}]}]},
-                {"id": "g2", "title": "另一群",
-                 "member_ids": ["leader", "88"],
-                 "sessions": {}, "messages": []}]}, f)
-        access = svc._issue_group_file_access("g1", "1")
-        self.assertIsNotNone(access)
+    def test_member_file_box_token_upload_download_isolation(self):
+        import hashlib
+        # 领队 send key 签发; 无 key/错成员拒绝; 只存哈希
+        self.assertEqual(public.post(
+            "/member-file-token", json={"worker": "1"}
+        ).status_code, 401)
+        r = public.post("/member-file-token", headers=bearer(SEND_KEY),
+                        json={"worker": "1"})
+        self.assertEqual(r.status_code, 200, r.text)
+        access = r.json()
         self.assertTrue(access["manifest_url"].endswith(
-            "/group-files/g1"))
-        # 非本群成员不签发; 服务端只存哈希不存明文
-        self.assertIsNone(svc._issue_group_file_access("g1", "88"))
-        with open(os.environ["PMO_GROUP_FILE_TOKEN_FILE"]) as f:
-            stored_tokens = f.read()
-        self.assertNotIn(access["token"], stored_tokens)
+            "/member-files/1"))
+        with open(os.environ["PMO_MEMBER_FILE_TOKEN_FILE"]) as f:
+            self.assertNotIn(access["token"], f.read())
         h = bearer(access["token"])
-        r = public.get("/group-files/g1", headers=h)
+        # 领队放素材进 inbox, 技师清单/下载核字节+SHA, Range 可用
+        payload = b"member-box-material" * 2048
+        sha = hashlib.sha256(payload).hexdigest()
+        r = public.post(
+            "/member-files/1/upload?box=inbox&filename=素材.bin",
+            headers={**bearer(SEND_KEY), "X-File-Sha256": sha},
+            content=payload)
         self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual(r.json()["files"][0]["name"], "素材.bin")
-        self.assertEqual(r.json()["files"][0]["size"], len(payload))
-        r = public.get("/group-files/g1/stored-a.bin", headers=h)
+        self.assertEqual(r.json()["sha256"], sha)
+        self.assertTrue(os.path.isfile(os.path.join(
+            DELIVERIES, "互联", "1号技师", "inbox", "素材.bin")))
+        r = public.get("/member-files/1", headers=h)
         self.assertEqual(r.status_code, 200, r.text)
+        item = r.json()["boxes"]["inbox"][0]
+        self.assertEqual((item["size"], item["sha256"]),
+                         (len(payload), sha))
+        r = public.get(item["download_path"], headers=h)
         self.assertEqual(r.content, payload)
-        # 令牌绑群: 拿 g1 令牌取 g2 拒绝; 无令牌/穿目录拒绝
+        r = public.get(item["download_path"],
+                       headers={**h, "Range": "bytes=0-9"})
+        self.assertEqual(r.status_code, 206, r.text)
+        self.assertEqual(r.content, payload[:10])
+        # 技师上传交付到 outbox; 同名不覆盖; SHA 不符拒绝
+        out = b"delivery-bytes" * 512
+        out_sha = hashlib.sha256(out).hexdigest()
+        r = public.post(
+            "/member-files/1/upload?filename=成片.mp4",
+            headers={**h, "X-File-Sha256": out_sha}, content=out)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["box"], "outbox")
+        self.assertEqual(public.post(
+            "/member-files/1/upload?filename=成片.mp4",
+            headers=h, content=out).status_code, 409)
+        self.assertEqual(public.post(
+            "/member-files/1/upload?filename=坏.bin",
+            headers={**h, "X-File-Sha256": "0" * 64},
+            content=out).status_code, 400)
+        # 技师令牌不能写 inbox、不能开别人的箱; 无令牌拒绝
+        self.assertEqual(public.post(
+            "/member-files/1/upload?box=inbox&filename=x.bin",
+            headers=h, content=b"x").status_code, 403)
         self.assertEqual(
-            public.get("/group-files/g2", headers=h).status_code, 401)
+            public.get("/member-files/88", headers=h).status_code, 401)
         self.assertEqual(
-            public.get("/group-files/g1").status_code, 401)
+            public.get("/member-files/1").status_code, 401)
         self.assertIn(public.get(
-            "/group-files/g1/%2e%2e%2fsecret", headers=h
+            "/member-files/1/inbox/%2e%2e%2fsecret", headers=h
         ).status_code, (404, 405))
-        # 移出群后旧令牌立即失效
-        with open(os.environ["MUSEHUB_GROUP_CHAT_FILE"], "w") as f:
-            json.dump({"groups": [{
-                "id": "g1", "title": "短剧项目",
-                "member_ids": ["leader"], "sessions": {},
-                "messages": []}]}, f)
+        # 领队取交付核对; 撤销后令牌失效
+        r = public.get("/member-files/1/outbox/成片.mp4",
+                       headers=bearer(SEND_KEY))
+        self.assertEqual(r.content, out)
+        r = public.post("/member-file-token/revoke",
+                        headers=bearer(SEND_KEY),
+                        json={"worker": "1"})
+        self.assertEqual(r.json()["revoked"], 1)
         self.assertEqual(
-            public.get("/group-files/g1", headers=h).status_code, 403)
+            public.get("/member-files/1", headers=h).status_code, 401)
+
+    def test_member_file_signed_url_download_upload(self):
+        import hashlib
+        from urllib.parse import urlparse
+        payload = b"signed-url-material" * 1024
+        sha = hashlib.sha256(payload).hexdigest()
+        r = public.post(
+            "/member-files/1/upload?box=inbox&filename=签名素材.bin",
+            headers={**bearer(SEND_KEY), "X-File-Sha256": sha},
+            content=payload)
+        self.assertEqual(r.status_code, 200, r.text)
+        # 无 send key 不能签; 签下载+上传 (上传绑 SHA)
+        self.assertEqual(public.post(
+            "/member-file-signed-url",
+            json={"worker": "1",
+                  "download_filename": "签名素材.bin"}
+        ).status_code, 401)
+        r = public.post(
+            "/member-file-signed-url", headers=bearer(SEND_KEY),
+            json={"worker": "1",
+                  "download_filename": "签名素材.bin",
+                  "upload_filename": "签名回传.bin",
+                  "upload_sha256": sha})
+        self.assertEqual(r.status_code, 200, r.text)
+        access = r.json()
+        dl = urlparse(access["download_url"])
+        ul = urlparse(access["upload_url"])
+        dl_path = dl.path + "?" + dl.query
+        ul_path = ul.path + "?" + ul.query
+        # 无 Authorization 头下载/Range; 篡改签名/串文件拒绝
+        r = public.get(dl_path)
+        self.assertEqual(r.content, payload)
+        r = public.get(dl_path, headers={"Range": "bytes=0-9"})
+        self.assertEqual((r.status_code, r.content),
+                         (206, payload[:10]))
+        bad = dl_path[:-1] + ("0" if dl_path[-1] != "0" else "1")
+        self.assertEqual(public.get(bad).status_code, 401)
+        self.assertEqual(public.get(
+            dl_path.replace("inbox/", "outbox/")).status_code, 401)
+        self.assertEqual(public.get(
+            "/member-files/1/inbox/签名素材.bin").status_code, 401)
+        # 上传绑 SHA: 错字节拒绝, 对字节落 outbox, 同名不覆盖
+        self.assertEqual(public.post(
+            ul_path, content=b"wrong").status_code, 400)
+        r = public.post(ul_path, content=payload)
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual((r.json()["box"], r.json()["sha256"]),
+                         ("outbox", sha))
+        self.assertEqual(public.post(
+            ul_path, content=payload).status_code, 409)
+        # 过期签名拒绝 (直接构造过期 exp 重签)
+        import time as _time
+        exp = int(_time.time()) - 10
+        sig = svc._member_file_signature(
+            "1", "download", "inbox", "签名素材.bin", exp)
+        self.assertEqual(public.get(
+            f"/member-files/1/inbox/签名素材.bin"
+            f"?exp={exp}&sig={sig}").status_code, 401)
+        # 清理本用例文件, 不污染同文件其他用例的清单断言
+        for box, name in (("inbox", "签名素材.bin"),
+                          ("outbox", "签名回传.bin")):
+            os.remove(os.path.join(
+                DELIVERIES, "互联", "1号技师", box, name))
+
+    def test_member_file_chunk_upload_resume(self):
+        import hashlib
+        import time as _time
+        from urllib.parse import urlparse
+        payload = bytes(range(256)) * 3000  # 768000 字节
+        sha = hashlib.sha256(payload).hexdigest()
+        chunk_size = 262144
+        total_chunks = -(-len(payload) // chunk_size)
+        # 签不绑 SHA 的上传 URL, 分片参数带 file_sha256
+        r = public.post(
+            "/member-file-signed-url", headers=bearer(SEND_KEY),
+            json={"worker": "1",
+                  "upload_filename": "分片回传.bin"})
+        self.assertEqual(r.status_code, 200, r.text)
+        ul = urlparse(r.json()["upload_url"])
+        base_q = (f"{ul.path}?{ul.query}&file_sha256={sha}"
+                  f"&total_size={len(payload)}"
+                  f"&chunk_size={chunk_size}"
+                  f"&total_chunks={total_chunks}")
+        def chunk(i):
+            return payload[i * chunk_size:(i + 1) * chunk_size]
+        # 篡改签名拒绝; 参数不合法拒绝
+        bad = base_q.replace("sig=", "sig=0", 1)
+        self.assertEqual(public.post(
+            bad + "&action=status").status_code, 401)
+        self.assertEqual(public.post(
+            base_q + "&action=chunk&index=99",
+            content=b"x").status_code, 400)
+        self.assertEqual(public.post(
+            base_q + "&action=chunk&index=0",
+            content=b"short").status_code, 400)
+        # 先传 0、2 两片 (模拟中途断), status 查已收/缺片
+        for i in (0, 2):
+            r = public.post(base_q + f"&action=chunk&index={i}",
+                            content=chunk(i))
+            self.assertEqual(r.status_code, 200, r.text)
+        r = public.post(base_q + "&action=status")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["received"], [0, 2])
+        self.assertEqual(r.json()["missing"], [1])
+        self.assertFalse(r.json()["exists"])
+        # 分片没齐 complete 拒绝; 补齐缺片 (重传已有片也行)
+        self.assertEqual(public.post(
+            base_q + "&action=complete").status_code, 409)
+        r = public.post(base_q + "&action=chunk&index=0",
+                        content=chunk(0))
+        self.assertEqual(r.status_code, 200, r.text)
+        r = public.post(base_q + "&action=chunk&index=1",
+                        content=chunk(1))
+        self.assertEqual(r.json()["received_count"], total_chunks)
+        r = public.post(base_q + "&action=complete")
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual((r.json()["size"], r.json()["sha256"]),
+                         (len(payload), sha))
+        target = os.path.join(
+            DELIVERIES, "互联", "1号技师", "outbox", "分片回传.bin")
+        with open(target, "rb") as f:
+            self.assertEqual(f.read(), payload)
+        # 同名不覆盖: status 报 exists, chunk/complete 409
+        r = public.post(base_q + "&action=status")
+        self.assertTrue(r.json()["exists"])
+        self.assertEqual(public.post(
+            base_q + "&action=chunk&index=0",
+            content=chunk(0)).status_code, 409)
+        # 合并 SHA 不符拒绝且不落盘
+        wrong = "0" * 64
+        r = public.post(
+            "/member-file-signed-url", headers=bearer(SEND_KEY),
+            json={"worker": "1",
+                  "upload_filename": "分片坏.bin"})
+        ul2 = urlparse(r.json()["upload_url"])
+        q2 = (f"{ul2.path}?{ul2.query}&file_sha256={wrong}"
+              f"&total_size={len(payload)}"
+              f"&chunk_size={chunk_size}"
+              f"&total_chunks={total_chunks}")
+        for i in range(total_chunks):
+            self.assertEqual(public.post(
+                q2 + f"&action=chunk&index={i}",
+                content=chunk(i)).status_code, 200)
+        self.assertEqual(public.post(
+            q2 + "&action=complete").status_code, 400)
+        self.assertFalse(os.path.exists(os.path.join(
+            DELIVERIES, "互联", "1号技师", "outbox", "分片坏.bin")))
+        # 过期分片暂存被清理 (meta mtime 拨回 8 天前)
+        chunks_root = os.path.join(
+            DELIVERIES, "互联", "1号技师", "outbox", ".chunks")
+        sessions = os.listdir(chunks_root)
+        self.assertEqual(len(sessions), 1)
+        old = _time.time() - 8 * 24 * 3600
+        os.utime(os.path.join(
+            chunks_root, sessions[0], "meta.json"), (old, old))
+        self.assertEqual(public.post(
+            base_q + "&action=status").status_code, 200)
+        self.assertFalse(os.path.exists(chunks_root))
+        os.remove(target)
+
+    def test_member_file_copy_and_landed_notify(self):
+        import hashlib as _hl
+        payload = b"relay-copy-payload" * 4096
+        sha = _hl.sha256(payload).hexdigest()
+        # 落箱通知改只记日志 (删群聊后不再扫群唤醒)
+        with self.assertLogs("pmo-owner-dispatch",
+                             level="INFO") as cm:
+            r = public.post(
+                "/member-files/1/upload?box=outbox"
+                "&filename=接力图.jpg",
+                headers=bearer(SEND_KEY), content=payload)
+        self.assertEqual(r.status_code, 200, r.text)
+        joined = "\n".join(cm.output)
+        self.assertIn("member file landed", joined)
+        self.assertIn("接力图.jpg", joined)
+        self.assertIn(sha, joined)
+        # 箱间复制: 无 send key 401
+        body = {"from_worker": "1", "filename": "接力图.jpg",
+                "to_worker": "88"}
+        self.assertEqual(public.post(
+            "/member-file-copy", json=body).status_code, 401)
+        r = public.post("/member-file-copy",
+                        headers=bearer(SEND_KEY), json=body)
+        self.assertEqual(r.status_code, 200, r.text)
+        d = r.json()
+        self.assertEqual(d["size"], len(payload))
+        self.assertEqual(d["sha256"], sha)
+        self.assertIn("elapsed_ms", d)
+        dst = os.path.join(DELIVERIES, "互联", "88号技师",
+                           "inbox", "接力图.jpg")
+        with open(dst, "rb") as f:
+            self.assertEqual(f.read(), payload)
+        # 同名不覆盖 409; 源不存在 404; 未知技师 400
+        self.assertEqual(public.post(
+            "/member-file-copy", headers=bearer(SEND_KEY),
+            json=body).status_code, 409)
+        self.assertEqual(public.post(
+            "/member-file-copy", headers=bearer(SEND_KEY),
+            json={**body, "filename": "没有.jpg",
+                  "to_filename": "x.jpg"}).status_code, 404)
+        self.assertEqual(public.post(
+            "/member-file-copy", headers=bearer(SEND_KEY),
+            json={**body, "to_worker": "99"}).status_code, 400)
+        os.remove(dst)
+        os.remove(os.path.join(
+            DELIVERIES, "互联", "1号技师", "outbox", "接力图.jpg"))
 
     # ---------- 假领队 / 假技师全流程 ----------
     def test_leader_bootstrap_direct_flow(self):

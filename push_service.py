@@ -494,43 +494,6 @@ def _chat_prefs():
     return data if isinstance(data, dict) else {}
 
 
-def _group_unread_items(muted):
-    """群聊未读: 成员回复晚于 read_at[group:<id>] 才计。"""
-    path = (os.environ.get("MUSEHUB_GROUP_CHAT_FILE")
-            or os.environ.get("PMO_GROUP_CHAT_FILE")
-            or os.path.join(DATA_DIR, "group-chats.json"))
-    data = _load_json(path, {})
-    prefs = _chat_prefs()
-    read_at = prefs.get("read_at") or {}
-    out = []
-    for group in (data.get("groups") or []):
-        if not isinstance(group, dict) or group.get("deleted"):
-            continue
-        gid = str(group.get("id") or "")
-        if not gid:
-            continue
-        since = float(read_at.get("group:" + gid) or 0)
-        fresh = [m for m in (group.get("messages") or [])
-                 if isinstance(m, dict)
-                 and m.get("kind") == "member"
-                 and float(m.get("ts") or 0) > since]
-        if not fresh:
-            continue
-        latest = fresh[-1]
-        out.append({
-            "kind": "group",
-            "label": str(group.get("title") or "群聊"),
-            "count": len(fresh),
-            "seq": int(float(latest.get("ts") or 0) * 1000),
-            "key": "group:" + gid,
-            "text": (str(latest.get("label") or "") + "：" +
-                     str(latest.get("text") or "有新消息")),
-            "url": "/admin/chats?group=" +
-                   urllib.parse.quote(gid),
-            "muted": bool(muted.get("group:" + gid)),
-        })
-    return out
-
 def _summary_payload(unread_items, latest_item=None):
     """把全部当前未读合成一张可展开通知卡。
 
@@ -617,7 +580,6 @@ def _collect_current():
                 "url": url,
                 "muted": bool(muted.get(wid)),
             })
-    unread_items.extend(_group_unread_items(muted))
     return unread_items
 
 

@@ -94,8 +94,6 @@ class AutoForwardWatcher:
                 return None, "旁聊 origin 缺 chat_id，无法自动转发"
             return {"surface": "side_chat", "chat_id": chat_id,
                     "label": origin.get("label")}, None
-        if surface == "group":
-            return None, "群聊 origin 不走自动转发 watcher"
         return None, "origin surface 不支持自动转发"
 
     def _baseline(self, worker, session_id):

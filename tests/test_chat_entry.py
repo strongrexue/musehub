@@ -10,10 +10,10 @@ import members_page  # noqa: E402
 
 
 class ChatEntryTest(unittest.TestCase):
-    def test_member_and_settings_icons_right_of_new_group(self):
+    def test_member_and_settings_icons_in_search_row(self):
         body = chats_page.CHATS_BODY
-        self.assertLess(body.index('id="newGroupBtn"'),
-                        body.index('id="membersBtn"'))
+        self.assertNotIn('id="newGroupBtn"', body)
+        self.assertNotIn('id="imGroup"', body)
         self.assertLess(body.index('id="membersBtn"'),
                         body.index('id="settingsBtn"'))
         self.assertIn('aria-label="技师"', body)
@@ -22,16 +22,6 @@ class ChatEntryTest(unittest.TestCase):
         js = chats_page.CHATS_JS
         self.assertIn("openEmbedModal('技师', '/admin/members?embed=1')", js)
         self.assertIn("openEmbedModal('设置', '/admin/settings?embed=1')", js)
-
-    def test_group_composer_has_no_outer_glass_frame(self):
-        css = chats_page.CHATS_CSS
-        self.assertNotIn(".grp-card,.grp-composer,.grp-side-head", css)
-        self.assertIn(
-            ".grp-composer{background:transparent!important;border:0!important;",
-            css)
-        self.assertIn("box-shadow:none!important;border-radius:0!important;",
-                      css)
-        self.assertIn("backdrop-filter:none!important}", css)
 
     def test_members_page_desktop_no_bounce(self):
         with open(os.path.join(ROOT, "admin_shell.py"),

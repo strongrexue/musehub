@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""musehub 私聊聚合视图（替代已取消的群聊频道层，owner 2026-12-16：
-不要群聊，保持私聊）。
+"""musehub 私聊聚合视图（owner 2026-12-16：保持 1 对 1 私聊）。
 
 定位：后台按技师看 1 对 1 对话聚合——主对话 + 旁聊列表、未读/
 最近回复，并能从后台直接私聊派发。实际发送走
 协调者注入的现有通道 dispatch_fn（即 /send 背后那条），本模块
 不自己发消息、不碰浏览器、不取凭证（协议旁聊列表除外，见下）。
 
-协调者整合示例（撤群聊挂载/导航、挂本模块时照此接）：
+协调者整合示例（挂本模块时照此接）：
 
     from private_chat import (register_private_chat_admin,
                               sessions_factory)
@@ -341,28 +340,6 @@ def _save_alias(wid, session_id, title, ctx=None):
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
-
-
-def _is_group_session(wid, session_id):
-    """该旁聊是否为某群聊的成员专用旁聊 (按群登记核对,
-    不靠标题, 改名也拦得住)。读不到登记按否处理, 前端
-    另按「群聊：」标题隐藏入口双保险。"""
-    path = (os.environ.get("MUSEHUB_GROUP_CHAT_FILE")
-            or os.environ.get("PMO_GROUP_CHAT_FILE")
-            or "/svcdata/group-chats.json")
-    try:
-        with open(path, encoding="utf-8") as fh:
-            data = json.load(fh)
-    except Exception:  # noqa: BLE001
-        return False
-    for g in (data.get("groups") or []):
-        if g.get("deleted"):
-            continue
-        sess = (g.get("sessions") or {}).get(str(wid)) or {}
-        if (sess.get("session_id") == session_id
-                and not sess.get("archived")):
-            return True
-    return False
 
 
 def _apply_aliases(wid, side, ctx=None):
@@ -1380,7 +1357,7 @@ def _cache_unread(worker_id, directory=None):
 
 # ---------- 会话偏好: 置顶/免打扰/已读水位 (微信式) ----------
 # 服务端落盘, 手机/PC 同步; 免打扰只拦 toast/系统推送,
-# 未读角标保留。key 为成员 id 或 group:<群 id>。
+# 未读角标保留。key 为成员 id。
 _CHAT_PREFS_LOCK = threading.Lock()
 DEFAULT_CHAT_PREFS_FILE = "/svcdata/chat-prefs.json"
 
@@ -2527,16 +2504,10 @@ def _save_chat_upload_pending(path, rows):
 
 
 def _record_chat_upload_pending(ref, worker_id, deliveries_dir=None,
-                                pending_file=None, group_id=None):
-    """登记未发送附件待清理。私聊 ref 带 rel_path; 群聊 ref
-    带 group_id + nas_rel_path (群聊/<群目录>/group-...), 显式
-    group_id 优先。kind: group / private。"""
+                                pending_file=None):
+    """登记未发送私聊附件待清理。ref 带 rel_path。"""
     ref = ref if isinstance(ref, dict) else {}
-    gid = str(group_id or ref.get("group_id") or "").strip()
-    kind = "group" if gid else str(ref.get("kind") or "private")
-    if kind not in ("group", "private"):
-        kind = "private"
-    rel = str(ref.get("rel_path") or ref.get("nas_rel_path") or "")
+    rel = str(ref.get("rel_path") or "")
     path = _chat_upload_pending_path(deliveries_dir, pending_file)
     with _pending_lock:
         rows = [r for r in _load_chat_upload_pending(path)
@@ -2544,10 +2515,8 @@ def _record_chat_upload_pending(ref, worker_id, deliveries_dir=None,
         row = {"stored_name": ref["stored_name"],
                "rel_path": rel,
                "worker_id": str(worker_id),
-               "kind": kind,
+               "kind": "private",
                "at": time.time()}
-        if gid:
-            row["group_id"] = gid
         rows.append(row)
         _save_chat_upload_pending(path, rows)
     return row
@@ -2573,13 +2542,11 @@ def cleanup_expired_chat_uploads(deliveries_dir=None,
                                  max_age_s=CHAT_UPLOAD_PENDING_TTL_S,
                                  now=None):
     """删超过 TTL 未发送的附件 (文件+待发送登记), 返回删除数。
-    私聊只删交付目录内的 inbox- 文件; 群聊 (kind=group/带
-    group_id/group- 前缀) 只删 deliveries/群聊/ 内的登记文件。
-    路径穿越/软链出界一律不删文件、保留登记待人工核。"""
+    只删交付目录内的 inbox- 文件。路径穿越/软链出界一律
+    不删文件、保留登记待人工核。"""
     base = os.path.realpath(
         deliveries_dir or os.environ.get(ENV_DELIVERIES_DIR)
         or DEFAULT_DELIVERIES_DIR)
-    group_base = os.path.join(base, "群聊")
     path = _chat_upload_pending_path(deliveries_dir, pending_file)
     cutoff = (now if now is not None else time.time()) - max_age_s
     removed = 0
@@ -2588,20 +2555,11 @@ def cleanup_expired_chat_uploads(deliveries_dir=None,
         kept = []
         for r in rows:
             expired = float(r.get("at") or 0) <= cutoff
-            rel = str(r.get("rel_path") or r.get("nas_rel_path")
-                      or "")
+            rel = str(r.get("rel_path") or "")
             name = str(r.get("stored_name") or "")
-            is_group = (r.get("kind") == "group"
-                        or bool(r.get("group_id"))
-                        or name.startswith("group-"))
             if expired and rel and name \
                     and os.path.basename(name) == name:
-                if is_group and name.startswith("group-"):
-                    root = group_base
-                elif not is_group and name.startswith("inbox-"):
-                    root = base
-                else:
-                    root = None
+                root = base if name.startswith("inbox-") else None
                 if root is not None:
                     dest = os.path.realpath(os.path.join(base, rel))
                     if os.path.commonpath([root, dest]) == root \
@@ -4615,8 +4573,6 @@ def register_private_chat_admin(app, ctx):
     from fastapi.responses import HTMLResponse, JSONResponse
 
     ctx = ctx or {}
-    # 群选项卡私聊点选镜像回调 (group_chat 注册后填入)。
-    option_choice_fn = _ctx_get(ctx, "option_choice_fn")
     check_session = _ctx_get(ctx, "check_session")
     if not callable(check_session):
         raise ValueError("private_chat ctx requires check_session")
@@ -4740,7 +4696,6 @@ def register_private_chat_admin(app, ctx):
     try:
         from chats_page import CHATS_BODY as _IM_BODY
         from chats_page import CHATS_JS as _IM_JS
-        # 群聊为私聊页原生功能 (2026-12-18), 无嵌入/旧群聊页
     except Exception:  # noqa: BLE001
         _IM_BODY, _IM_JS = _CHATS_BODY, _CHATS_JS
 
@@ -4773,9 +4728,8 @@ def register_private_chat_admin(app, ctx):
         if isinstance(body.get("order"), list):
             return {"ok": True,
                     "prefs": update_chat_order(body["order"], ctx=ctx)}
-        key = str(body.get("worker_id") or body.get("key") or "")
-        if not key.startswith("group:"):
-            key = require_worker(key)
+        key = require_worker(
+            str(body.get("worker_id") or body.get("key") or ""))
         try:
             prefs = update_chat_pref(
                 key,
@@ -4856,7 +4810,7 @@ def register_private_chat_admin(app, ctx):
         # 去掉 inbox-<时间>-<随机>- 前缀, 保留原文件名观感
         raw_name = re.sub(
             r"^inbox-\d{14}-[0-9a-f]{6}-", "", raw_name)
-        # 源在交付目录 (群聊/旧保留文件): 字节直写目标成员
+        # 源在交付目录 (旧保留文件): 字节直写目标成员
         # 工作区, 不再复制一份落 服务器 (2026-12-18)。
         fn = _ctx_get(ctx, "direct_write_fn")
         if not callable(fn):
@@ -4917,7 +4871,12 @@ def register_private_chat_admin(app, ctx):
                 # 现取 Cookie+串行锁排队实测 19-53s, 必撞前端
                 # 20s 超时。显式 sync=1 才同步等。
         conv = worker_conversations(wid, detail_ctx)
+        try:
+            from chats_page import PAGE_VERSION as _pv
+        except Exception:  # noqa: BLE001
+            _pv = ""
         return {"ok": True, "conversation": conv,
+                "page_version": _pv,
                 **hub.dispatch_mode()}
 
     _event_hub = _ChatEventHub(ctx)
@@ -5017,15 +4976,6 @@ def register_private_chat_admin(app, ctx):
                 retry_failed=bool(body.get("retry_failed")))
         except (PrivateChatError, ValueError) as e:
             raise map_error(e)
-        # 私聊点选群选项卡: 即时镜像回群, 不与群脱节。
-        # 只认群专用旁聊+选项原文, 普通私聊不进群。
-        if callable(option_choice_fn):
-            try:
-                option_choice_fn(
-                    wid, body.get("session_id"),
-                    body.get("message"))
-            except Exception:  # noqa: BLE001 - 不拖垮私聊发送
-                pass
         if result.get("status") == "dispatching":
             code = 202
         elif result.get("duplicate"):
@@ -5054,7 +5004,7 @@ def register_private_chat_admin(app, ctx):
             worker_id: str, file: UploadFile | None = File(default=None),
             authorization: str | None = Header(default=None)):
         """私聊附件上传：后台 session 鉴权，字节经内存直写
-        目标成员工作区（只留群聊文件落 服务器，2026-12-18），
+        目标成员工作区（私聊附件不落 服务器，2026-12-18），
         返回 direct 引用供随消息派发。不在公网白名单。"""
         require_session(authorization)
         wid = require_worker(worker_id)
@@ -5390,8 +5340,7 @@ def register_private_chat_admin(app, ctx):
             authorization: str | None = Header(default=None)):
         """归档旁聊：协议只有 session.archive 没有真删除,
         如实叫归档 (从列表消失, 不是彻底删除)。主会话不可
-        归档; 群聊专用旁聊不在这里归档 (断群成员链路),
-        去群里移出成员。不在公网白名单。"""
+        归档。不在公网白名单。"""
         require_session(authorization)
         wid = require_worker(worker_id)
         body = body if isinstance(body, dict) else {}
@@ -5399,11 +5348,6 @@ def register_private_chat_admin(app, ctx):
         if not session_id:
             raise HTTPException(status_code=400,
                                 detail="主会话不可归档")
-        if _is_group_session(wid, session_id):
-            raise HTTPException(
-                status_code=400,
-                detail="群聊专用旁聊不能在这里归档，"
-                       "请去群里移出该成员")
         enabled = _resolve_enabled(
             _ctx_first(ctx, ("enabled_flag", "enabled",
                              "proto_enabled", "protocol_enabled")),

@@ -19,6 +19,8 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+      - id: date
+        run: echo "tag=$(TZ=Asia/Shanghai date +%Y%m%d)" >> "$GITHUB_OUTPUT"
       - uses: docker/build-push-action@v6
         with:
           context: .
@@ -26,3 +28,4 @@ jobs:
           tags: |
             ghcr.io/strongrexue/musehub:latest
             ghcr.io/strongrexue/musehub:${{ github.sha }}
+            ghcr.io/strongrexue/musehub:${{ steps.date.outputs.tag }}
