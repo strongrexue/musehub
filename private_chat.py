@@ -5143,6 +5143,12 @@ def register_private_chat_admin(app, ctx):
                         fh.write(data)
                     os.replace(tmp, cached)
                     found = cached
+                    data = None  # 整文件字节用完即放, 再 trim
+                    try:
+                        import mem_guard as _mem_guard
+                        _mem_guard.trim_memory("media-fetch")
+                    except Exception:  # noqa: BLE001 - 回收不拖垮主流程
+                        pass
                     base = os.path.realpath(cache_dir)
             if found is None:
                 raise HTTPException(status_code=404,
@@ -5189,6 +5195,11 @@ def register_private_chat_admin(app, ctx):
                              "scale='min(640,iw)':-2", tmp],
                             check=True, timeout=30)
                     os.replace(tmp, tpath)
+                try:
+                    import mem_guard as _mem_guard
+                    _mem_guard.trim_memory("thumb-gen")
+                except Exception:  # noqa: BLE001 - 回收不拖垮主流程
+                    pass
                 return FileResponse(
                     tpath, media_type="image/webp",
                     headers={"Cache-Control":
@@ -5401,26 +5412,6 @@ def register_private_chat_admin(app, ctx):
             raise HTTPException(status_code=503,
                                 detail="领队历史通道未接通")
         return provider(True)
-
-    @app.post("/admin/api/chats/transcribe")
-    def chats_transcribe_api(
-            file: UploadFile | None = File(default=None),
-            authorization: str | None = Header(default=None)):
-        """私聊听写转写：Edge Android 的 SpeechRecognition 有壳
-        无服务（不报错不出结果），前端录音上传、后台 whisper
-        本地转写。后台 session 鉴权，不在公网白名单。"""
-        require_session(authorization)
-        if file is None:
-            raise HTTPException(status_code=400, detail="缺少录音")
-        data = file.file.read(25 * 1024 * 1024 + 1)
-        try:
-            from asr_service import AsrUnavailable, transcribe_audio
-            text = transcribe_audio(data, file.filename or "voice.webm")
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e))
-        except Exception as e:  # noqa: BLE001 AsrUnavailable 等
-            raise HTTPException(status_code=503, detail=str(e))
-        return {"ok": True, "text": text}
 
     @app.post("/admin/api/chats/{worker_id}/clear-log")
     def chats_clear_log_api(

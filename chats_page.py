@@ -14,7 +14,7 @@
 # 自动更新/提示刷新, 不再靠人记着手动刷新 (2026-12-23
 # 真机视频: 部署后旧页面还在跑, 上滑照跳)。改前端
 # 行为时递增, JS 侧 MH_PAGE_VERSION 必须同值。
-PAGE_VERSION = "20261223b"
+PAGE_VERSION = "20261223c"
 
 CHATS_CSS = """
 body:has(.im) .wrap{padding-bottom:16px}
@@ -178,7 +178,6 @@ justify-content:center}
 .im-tool:hover{background:var(--card);color:var(--text)}
 .im-tool.on{color:var(--accent);background:rgba(10,132,255,.12)}
 .im-tool svg{width:19px;height:19px;flex:0 0 auto}
-.im-tool.rec{color:var(--red)}
 .im-send{flex:0 0 auto!important;width:44px!important;height:44px;
 min-height:44px;min-width:44px;padding:0;border-radius:50%;
 display:inline-flex;align-items:center;justify-content:center;
@@ -245,9 +244,6 @@ overflow:hidden;overflow-wrap:anywhere}
 .im-toast.bad{background:#b42318}
 .im-toast.clickable{pointer-events:auto;cursor:pointer}
 .im-toast.message{background:#6941c6;border:1px solid #bdb4fe}
-.im-tool.rec{animation:im-pulse 1.1s ease-in-out infinite}
-@keyframes im-pulse{0%,100%{background:rgba(255,59,48,.08)}
-50%{background:rgba(255,59,48,.26)}}
 /* 派任务弹窗：移动端底部抽屉，桌面居中卡 */
 .im-modal{display:none;position:fixed;inset:0;z-index:70;
 background:rgba(0,0,0,.42);align-items:flex-end;justify-content:center}
@@ -415,7 +411,6 @@ min-height:48px}
 flex:0 0 auto;border-radius:50%;background:var(--bg);
 border:1px solid var(--border);color:var(--text);padding:0}
 .im-plus svg{width:20px;height:20px}
-#micBtn{flex:0 0 auto}
 .im-menu{left:6px;bottom:calc(100% + 8px);
 border-radius:18px;padding:6px;z-index:30}
 .im-menu.right{left:auto;right:6px}
@@ -428,7 +423,7 @@ margin:6px 4px}
 width:1px;height:1px;opacity:0;pointer-events:none}
 
 /* owner 2026-12-16 输入框还原官方：浅灰大圆角卡、文字在上、
-   底部左 + 右麦克风+浅紫圆发送；无蓝聚焦边、无可见滚动条 */
+   底部左 + 右浅紫圆发送；无蓝聚焦边、无可见滚动条 */
 .im-card{border:0;border-radius:26px;padding:8px 10px 6px;
 background:color-mix(in srgb,var(--bg) 92%,var(--card));
 box-shadow:none}
@@ -441,7 +436,6 @@ scrollbar-width:none;-ms-overflow-style:none}
 .im-compose-tools .spacer{flex:1}
 .im-plus{background:transparent;border:0;color:var(--text)}
 .im-plus:hover{background:color-mix(in srgb,var(--bg) 70%,var(--card))}
-#micBtn{background:transparent;border:0;color:var(--text)}
 #sendBtn.im-send{background:#c9bdf0!important;color:#2e2450!important;
 border:0!important}
 #sendBtn.im-send[disabled]{background:#e4e4e8!important;
@@ -449,14 +443,10 @@ color:#a8a8b0!important}
 .im-chip.quote{border:0;background:rgba(124,102,200,.14);
 color:#4a3d75;max-width:100%}
 /* owner 2026-12-16 官方 composer 行为：空输入单行胶囊
-   (+ 左 / 占位 / 麦克风右，无发送钮)；有文字展开为卡片，
-   麦克风让位浅紫圆形发送钮，+ 落到底部行左。 */
+   (+ 左 / 占位 / 发送钮右)；有文字展开为卡片，
+   + 落到底部行左。 */
 .im-card{transition:border-radius .18s ease}
-#micBtn,#sendBtn{transition:opacity .15s ease,transform .15s ease}
-.im-card:not(.has-text) #sendBtn{display:none!important}
-.im-card.has-text #micBtn{display:none!important}
-.im-card.dictating #micBtn{display:inline-flex!important}
-.im-card.dictating #sendBtn{display:none!important}
+#sendBtn{transition:opacity .15s ease,transform .15s ease}
 .im-card:not(.has-text){border-radius:999px;padding:4px 6px}
 .im-card:not(.has-text) textarea{padding:12px 52px;min-height:48px}
 .im-card:not(.has-text) .im-compose-tools{position:absolute;
@@ -466,7 +456,7 @@ left:6px;right:6px;bottom:6px;pointer-events:none}
 @keyframes imSendIn{from{opacity:0;transform:scale(.7)}
 to{opacity:1;transform:scale(1)}}
 .im-card.has-text #sendBtn{animation:imSendIn .15s ease}
-/* 空/单行：单行浅灰胶囊 (+/占位或文字/麦克风或发送同排)；
+/* 空/单行：单行浅灰胶囊 (+/占位或文字/发送同排)；
    多行才长高两段卡，删回单行收回 (owner 2026-12-16) */
 .im-card:not(.multiline){border-radius:999px;padding:4px 6px}
 .im-card:not(.multiline) textarea{padding:12px 52px;min-height:48px}
@@ -525,7 +515,6 @@ min-height:46px;height:46px;max-height:128px}
 .im-plus,.im-tool{min-height:40px;min-width:40px}
 .im-plus{width:40px;height:40px}
 .im-plus svg{width:23px;height:23px}
-#micBtn svg{width:22px;height:22px}
 .im-send{width:42px!important;height:42px;min-height:42px;min-width:42px}
 .im-send svg{width:20px;height:20px}
 
@@ -681,7 +670,6 @@ min-height:42px;height:42px;max-height:118px}
 .im-plus,.im-tool{min-height:44px;min-width:40px}
 .im-plus{width:38px;height:38px}
 .im-plus svg{width:21px;height:21px}
-#micBtn svg{width:20px;height:20px}
 .im-send{width:40px!important;height:40px;min-height:44px;min-width:40px}
 .im-send svg{width:18px;height:18px}
 .im-filecard{gap:9px;margin-top:8px;padding:9px 10px;border-radius:14px}
@@ -895,7 +883,7 @@ white-space:pre-wrap;word-break:break-word}
 """
 
 CHATS_CSS += """
-/* composer 工具位: + 表情 | 输入 | 听写/发送；无按住说话 */
+/* composer 工具位: + 表情 | 输入 | 发送 */
 .im-card:not(.multiline) textarea{padding-left:88px;padding-right:52px}
 .im-card.has-text:not(.multiline) textarea{padding-right:52px}
 
@@ -1210,8 +1198,6 @@ aria-label="添加附件与动作" aria-haspopup="menu"><svg viewBox="0 0 24 24"
 <button type="button" class="im-tool" id="emojiBtn"
 aria-label="表情" aria-haspopup="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M8.5 14.5c1 1.2 2.2 1.8 3.5 1.8s2.5-.6 3.5-1.8"/><circle cx="9" cy="9.5" r=".6" fill="currentColor"/><circle cx="15" cy="9.5" r=".6" fill="currentColor"/></svg></button>
 <span class="spacer"></span>
-<button type="button" class="im-tool" id="micBtn"
-aria-label="听写"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg></button>
 <button type="button" class="im-send" id="sendBtn" disabled
 aria-label="发送私聊消息"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
 </div>
@@ -1310,7 +1296,7 @@ except Exception:  # noqa: BLE001 - 弹窗模块缺失不拖垮私聊页
     pass
 
 CHATS_JS = r"""
-const MH_PAGE_VERSION = '20261223b';
+const MH_PAGE_VERSION = '20261223c';
 let WORKERS = [], META = {}, QUOTA = {}, CURRENT = null, MODE = {};
 let TARGET = '', PENDING = [], SENDING = false;
 /* 统一会话状态: {kind:'w',wid,sid}; null=纯列表态。
@@ -5480,174 +5466,6 @@ document.addEventListener('click', async ev => {
   if(!ev.target.closest('#switchMenu,#headIdentity'))
     $('#switchMenu').classList.remove('show');
 });
-
-/* ---- 听写（owner 2026-12-16 真机没作用修复） ----
-   Edge Android 暴露 webkitSpeechRecognition 但背后无语音服务：
-   不报错、不出结果。策略：Edge/无 SR 直接走录音上传后台
-   whisper 转写；其余浏览器先 SR（中间结果实时填入、错误
-   明说），8 秒无任何结果自动降级录音通道。 */
-let RECOG = null, RECORDER = null, REC_STREAM = null;
-let RECOG_FALLBACK = false;
-const IS_EDGE = /EdgA?\//.test(navigator.userAgent);
-function micState(state){
-  const b = $('#micBtn');
-  b.classList.toggle('rec', state === 'rec');
-  b.classList.toggle('busy', state === 'busy');
-  b.setAttribute('aria-label', state === 'rec' ? '听写中，再点结束'
-    : state === 'busy' ? '转写中' : '听写');
-  const card = $('#composerCard');
-  if(card) card.classList.toggle('dictating',
-    state === 'rec' || state === 'busy');
-}
-function fillDictation(txt){
-  if(!txt) return;
-  const t = $('#composer');
-  t.value = (t.value ? t.value.replace(/\s+$/, '') : '') + txt;
-  autoGrow(); updateComposer();
-}
-const SR_ERR = {
-  'not-allowed': '麦克风权限被拒，请在浏览器站点设置里允许麦克风',
-  'service-not-allowed': '浏览器不允许语音服务，改用录音转写',
-  'no-speech': '没听清，请再说一次',
-  'network': '语音服务网络不通，改用录音转写',
-  'audio-capture': '找不到麦克风设备',
-  'language-not-supported': '浏览器不支持中文听写，改用录音转写',
-  'aborted': '听写已取消',
-};
-function startRecorder(){
-  if(RECORDER){ RECORDER.stop(); return; }
-  if(!navigator.mediaDevices || !window.MediaRecorder){
-    showResult(false, '当前浏览器不支持录音听写，请换 Chrome/Edge。');
-    return;
-  }
-  showResult(true, '正在请求麦克风权限…');
-  navigator.mediaDevices.getUserMedia({audio: true})
-    .then(stream => {
-      REC_STREAM = stream;
-      const mime = ['audio/webm;codecs=opus', 'audio/webm',
-        'audio/mp4', 'audio/ogg'].find(m =>
-        MediaRecorder.isTypeSupported(m)) || '';
-      RECORDER = new MediaRecorder(stream,
-        mime ? {mimeType: mime} : undefined);
-      const chunks = [];
-      RECORDER.ondataavailable = ev => {
-        if(ev.data && ev.data.size) chunks.push(ev.data);
-      };
-      RECORDER.onstop = async () => {
-        const type = RECORDER.mimeType || 'audio/webm';
-        RECORDER = null;
-        REC_STREAM.getTracks().forEach(t => t.stop());
-        REC_STREAM = null;
-        const blob = new Blob(chunks, {type: type});
-        if(blob.size < 800){
-          micState(''); showResult(false, '录音太短，没听清。');
-          return;
-        }
-        micState('busy');
-        showResult(true, '录音完成，正在转写…');
-        try{
-          const ext = type.includes('mp4') ? 'm4a'
-            : type.includes('ogg') ? 'ogg' : 'webm';
-          const fd = new FormData();
-          fd.append('file', blob, 'voice.' + ext);
-          const res = await fetch('/admin/api/chats/transcribe',
-            {method: 'POST',
-             headers: {'Authorization': 'Bearer ' + SESSION},
-             body: fd});
-          let data = {}; try{ data = await res.json(); }catch(e){}
-          if(res.status === 401){
-            localStorage.removeItem('musehub-admin-session');
-            location.replace('/?login=1'); return;
-          }
-          if(!res.ok || !data.ok)
-            throw new Error(data.detail || ('HTTP ' + res.status));
-          if(data.text){
-            fillDictation(data.text);
-            showResult(true, '听写完成');
-          }else showResult(false, '没识别出内容，请再说一次。');
-        }catch(e){
-          showResult(false, '转写失败：' + e.message);
-        }
-        micState('');
-      };
-      RECORDER.start();
-      micState('rec');
-      showResult(true, '正在录音，再点麦克风结束并转写');
-    })
-    .catch(e => {
-      micState('');
-      showResult(false, e && e.name === 'NotAllowedError'
-        ? '麦克风权限被拒，请在浏览器站点设置里允许麦克风'
-        : '麦克风启动失败：' + (e.message || e.name || e));
-    });
-}
-function startSR(SR){
-  RECOG_FALLBACK = false;
-  RECOG = new SR();
-  RECOG.lang = 'zh-CN';
-  RECOG.interimResults = true;
-  RECOG.continuous = false;
-  let got = false, base = $('#composer').value;
-  const watchdog = setTimeout(() => {
-    if(!got && RECOG){
-      RECOG_FALLBACK = true;
-      try{ RECOG.abort(); }catch(e){}
-      showResult(true, '浏览器听写无响应，改用录音转写');
-      setTimeout(() => {
-        if(RECOG_FALLBACK){ RECOG_FALLBACK = false; RECOG = null;
-          micState(''); startRecorder(); }
-      }, 600);
-    }
-  }, 8000);
-  RECOG.onstart = () => {
-    micState('rec');
-    showResult(true, '正在聆听，再点麦克风结束');
-  };
-  RECOG.onresult = ev => {
-    got = true;
-    let interim = '', final = '';
-    for(const r of ev.results){
-      if(r.isFinal) final += r[0].transcript;
-      else interim += r[0].transcript;
-    }
-    const t = $('#composer');
-    t.value = base + final + interim;
-    if(final) base = t.value;
-    autoGrow(); updateComposer();
-  };
-  RECOG.onerror = ev => {
-    clearTimeout(watchdog);
-    const code = ev.error || '';
-    if(['service-not-allowed','network','language-not-supported',
-        'audio-capture'].includes(code)){
-      RECOG_FALLBACK = true;
-      showResult(true, '浏览器听写不可用，改用录音转写');
-      return;
-    }
-    showResult(false, '听写失败：' +
-      (SR_ERR[code] || code || '未知错误'));
-  };
-  RECOG.onend = () => {
-    clearTimeout(watchdog);
-    RECOG = null; micState('');
-    if(RECOG_FALLBACK){ RECOG_FALLBACK = false; startRecorder(); }
-  };
-  try{ RECOG.start(); }catch(e){
-    clearTimeout(watchdog);
-    RECOG = null; micState('');
-    showResult(false, '听写启动失败：' + e.message);
-  }
-}
-$('#micBtn').addEventListener('click', () => {
-  if(RECOG){ RECOG.stop(); return; }
-  if(RECORDER){ RECORDER.stop(); return; }
-  const SR = window.SpeechRecognition ||
-    window.webkitSpeechRecognition;
-  // Edge 有壳无服务，直接录音转写，不让用户干等无反应
-  if(!SR || IS_EDGE) startRecorder();
-  else startSR(SR);
-});
-
 
 /* ---- 转发 / 多选 / 表情 / 语音条 / 文件手势 ---- */
 function rowPayload(row){

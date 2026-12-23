@@ -2,6 +2,12 @@
 # musehub 启动脚本：单进程 sender（端口 18611）+ 公网白名单口 18612。
 set -u
 export PYTHONDONTWRITEBYTECODE=1
+# 内存优化 (2026-12-23): 限 glibc arena 数 + 调小
+# trim/mmap 阈值, 大缓冲释放后及时还系统, 防 RSS
+# 滞留高位 (122 线程默认最多 160 个 arena)。
+export MALLOC_ARENA_MAX="${MALLOC_ARENA_MAX:-2}"
+export MALLOC_TRIM_THRESHOLD_="${MALLOC_TRIM_THRESHOLD_:-131072}"
+export MALLOC_MMAP_THRESHOLD_="${MALLOC_MMAP_THRESHOLD_:-131072}"
 
 supervise() {
   local name="$1"; shift
@@ -16,7 +22,7 @@ supervise() {
 
 # 协议侧车 venv: 镜像内 /opt/proto-venv 优先; 过渡部署部署用持久
 # /svcdata/proto-venv (重启不丢); 都没有则侧车自动回退浏览器。
-for _pv in /opt/proto-venv /svcdata/proto-venv /opt/asr-venv /svcdata/asr-venv; do
+for _pv in /opt/proto-venv /svcdata/proto-venv; do
   if [ -d "$_pv/lib/python3.12/site-packages" ]; then
     export PYTHONPATH="$_pv/lib/python3.12/site-packages${PYTHONPATH:+:$PYTHONPATH}"
   fi

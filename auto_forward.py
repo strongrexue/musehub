@@ -396,6 +396,11 @@ class AutoForwardWatcher:
                      detail="forwarded", dest_rel=dest_rel)
         log.info("auto-forward ok watch=%s worker=%s file=%s",
                  watch["id"], watch["worker"], name)
+        try:
+            import mem_guard as _mem_guard
+            _mem_guard.trim_memory("forward")
+        except Exception:  # noqa: BLE001 - 回收不拖垮主流程
+            pass
         return {"watch_id": watch["id"], "ok": True,
                 "name": name, "dest_rel_path": dest_rel}
 

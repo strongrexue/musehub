@@ -39,11 +39,6 @@ RUN python3 -m venv /opt/proto-venv \
     && /opt/proto-venv/bin/pip install --no-cache-dir -r /tmp/requirements-proto.txt
 ENV PYTHONPATH=/opt/proto-venv/lib/python3.12/site-packages
 
-# 听写转写隔离 venv: faster-whisper, 模型运行时下载到 /svcdata。
-COPY requirements-asr.txt /tmp/requirements-asr.txt
-RUN python3 -m venv /opt/asr-venv \
-    && /opt/asr-venv/bin/pip install --no-cache-dir -r /tmp/requirements-asr.txt
-
 WORKDIR /work
 # 业务代码打进镜像：服务与后台（无领队包/常驻脚本模板）。
 COPY admin.py admin_shell.py favicon_data.py pwa.py login_session.py mh_proxy.py \
@@ -52,7 +47,7 @@ COPY admin.py admin_shell.py favicon_data.py pwa.py login_session.py mh_proxy.py
      memory_hub.py \
      private_chat.py vnc_login.py \
      five_files.py soul_modal.py ability_modal.py fleet_control.py fleet_extras.py global_proxy.py members_page.py chats_page.py approval_cards.py \
-     scheduled_hub.py asr_service.py tts_service.py custom_avatar.py storage_guard.py push_service.py \
+     scheduled_hub.py mem_guard.py tts_service.py custom_avatar.py storage_guard.py push_service.py \
      auto_forward.py \
-     requirements-proto.txt requirements-asr.txt start.sh /work/
+     requirements-proto.txt start.sh /work/
 CMD ["bash", "/work/start.sh"]

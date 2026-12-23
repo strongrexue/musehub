@@ -810,7 +810,7 @@ class ApiTest(PrivateChatTestBase):
         self.assertIn(ref["stored_name"], self.dispatch.calls[0][1])
         # 页面带新 composer 标记
         page = self.client.get("/admin/chats")
-        for marker in ("im-card", "派任务", "听写", "发送给"):
+        for marker in ("im-card", "派任务", "发送给"):
             self.assertIn(marker, page.text)
 
 class ComposerToolsTest(PrivateChatTestBase):
@@ -918,7 +918,9 @@ class TimelineTest(PrivateChatTestBase):
         self.assertIn("min-width:0", chats_page.CHATS_CSS)
         self.assertIn('class="im-card"', chats_page.CHATS_BODY)
         self.assertIn('id="plusBtn"', chats_page.CHATS_BODY)
-        self.assertIn('id="micBtn"', chats_page.CHATS_BODY)
+        # 听写已删 (2026-12-23): 无麦克风钮/转写入口
+        self.assertNotIn('id="micBtn"', chats_page.CHATS_BODY)
+        self.assertNotIn("transcribe", chats_page.CHATS_JS)
         self.assertIn("发送给 ", chats_page.CHATS_JS)
         self.assertIn("autoGrow", chats_page.CHATS_JS)
         self.assertIn("updateComposer", chats_page.CHATS_JS)
@@ -935,7 +937,6 @@ class TimelineTest(PrivateChatTestBase):
         self.assertIn("data-chip-task", chats_page.CHATS_JS)
         self.assertNotIn("data-unchip-secret", chats_page.CHATS_JS)
         self.assertNotIn("附件已上传：", chats_page.CHATS_JS)
-        self.assertNotIn("听写中，再点麦克风结束", chats_page.CHATS_JS)
         # owner 纠正：头部回退改前收窄形态（非中央大头像），
         # 气泡保持干净无逐条头像/名字
         self.assertNotIn("im-identity", chats_page.CHATS_CSS)
@@ -1022,46 +1023,24 @@ if __name__ == "__main__":
 
 
 @unittest.skipUnless(HAS_FASTAPI, "fastapi unavailable")
-class TranscribeApiTest(ApiTest):
-    """听写转写端点：鉴权 + mock whisper，不真下载模型。"""
+class TranscribeRemovedTest(ApiTest):
+    """听写/ASR 已删 (2026-12-23): 端点不存在, 页面无入口。"""
 
-    def test_transcribe_requires_session(self):
-        r = self.client.post(
-            "/admin/api/chats/transcribe",
-            files={"file": ("voice.webm", b"x" * 100, "audio/webm")})
-        self.assertEqual(r.status_code, 401)
-
-    def test_transcribe_mocked(self):
-        import asr_service
-        orig = asr_service.transcribe_audio
-        asr_service.transcribe_audio = lambda data, fn="": "汇报进度"
-        try:
-            r = self.client.post(
-                "/admin/api/chats/transcribe", headers=self.auth,
-                files={"file": ("voice.webm", b"x" * 100,
-                                "audio/webm")})
-        finally:
-            asr_service.transcribe_audio = orig
-        self.assertEqual(r.status_code, 200, r.text)
-        self.assertEqual(r.json()["text"], "汇报进度")
-
-    def test_transcribe_empty_400(self):
+    def test_transcribe_endpoint_gone(self):
         r = self.client.post(
             "/admin/api/chats/transcribe", headers=self.auth,
-            files={"file": ("voice.webm", b"", "audio/webm")})
-        self.assertEqual(r.status_code, 400)
+            files={"file": ("voice.webm", b"x" * 100,
+                            "audio/webm")})
+        self.assertIn(r.status_code, (404, 405))
 
-    def test_chats_page_mic_and_switcher_markers(self):
+    def test_chats_page_no_mic_switcher_markers(self):
         import chats_page
         js = chats_page.CHATS_JS
-        # Edge 有壳无服务 -> 录音转写通道；错误明说；中间结果
-        self.assertIn("IS_EDGE", js)
-        self.assertIn("/admin/api/chats/transcribe", js)
-        self.assertIn("interimResults = true", js)
-        self.assertIn("麦克风权限被拒", js)
+        self.assertNotIn("micBtn", js)
+        self.assertNotIn("SpeechRecognition", js)
         self.assertNotIn("startGroupRecorder", js)
         self.assertNotIn("holdBtn", js)
-        # 点头像快速换私聊对象
+        # 点头像快速换私聊对象 (与听写无关, 保留)
         self.assertIn("data-switch", js)
         self.assertIn("toggleSwitch", js)
         self.assertIn('id="switchMenu"', chats_page.CHATS_BODY)

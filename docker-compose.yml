@@ -12,6 +12,10 @@ services:
     environment:
       # 时区: 按部署者所在地填, 如 Asia/Shanghai; 不填为 UTC
       - TZ=${TZ:-UTC}
+      # 内存优化: 限 glibc arena, 防 RSS 滞留高位
+      - MALLOC_ARENA_MAX=2
+      - MALLOC_TRIM_THRESHOLD_=131072
+      - MALLOC_MMAP_THRESHOLD_=131072
       # 发送 Key (代码读 PMO_SEND_KEY): 自己生成至少 32 字随机字符填入,
       # 或留空由服务首次启动自动生成并写入 musehub-data/send-key.txt
       - PMO_SEND_KEY=${PMO_SEND_KEY:-}

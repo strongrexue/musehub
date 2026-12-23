@@ -2295,6 +2295,11 @@ def _quota_refresh_once(only=None):
         log.info("quota refresh done total=%s ok=%s fail=%s",
                  summary.get("total"), summary.get("ok_count"),
                  summary.get("fail_count"))
+        try:
+            import mem_guard as _mem_guard
+            _mem_guard.trim_memory("quota-refresh")
+        except Exception:  # noqa: BLE001 - 回收不拖垮主流程
+            pass
         return {"ok": True, **_QUOTA_REFRESH_STATE["last_summary"]}
     except Exception as e:  # noqa: BLE001
         log.warning("quota refresh failed: %s", type(e).__name__)
@@ -3961,6 +3966,23 @@ def fetch_attachment_status(job_id: str = "",
 
 @app.on_event("startup")
 async def startup():
+    # 内存优化 (2026-12-23): 同步接口线程池封顶。anyio 默认
+    # 40 线程放大 glibc arena 碎片; 13 成员私聊轮询 + 后台
+    # 操作并发峰值远低于 20, 媒体/额度等重活走自有线程不占
+    # 此池。env PMO_SYNC_THREAD_LIMIT 可调 (下限 4)。
+    try:
+        import anyio
+        _limit = _env_int("PMO_SYNC_THREAD_LIMIT", 20, minimum=4)
+        anyio.to_thread.current_default_thread_limiter(
+        ).total_tokens = _limit
+        log.info("sync threadpool limit=%d", _limit)
+    except Exception as e:  # noqa: BLE001
+        log.warning("threadpool limit unavailable: %s", e)
+    try:
+        import mem_guard as _mem_guard
+        _mem_guard.start_background()
+    except Exception as e:  # noqa: BLE001 - 回收不拖垮主流程
+        log.warning("mem guard unavailable: %s", e)
     MANAGER.start_background()
     try:
         _get_auto_forward_watcher()
